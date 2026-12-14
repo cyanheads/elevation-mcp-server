@@ -1,10 +1,10 @@
 ---
 name: elevation-guide
-description: Assess route terrain, refine candidate high points, and evaluate visual or radio sightlines with elevation_* tools. Use when a task starts from named places or route geometry, chains terrain calls, or needs a conclusion supported by coverage, sampling, and height references.
+description: Assess routes, refine candidate high points, size antennas, check visual or radio sightlines, and interpret self-hosted bathymetry with elevation_* tools. Use when a conclusion depends on coverage, sampling, survey provenance or height references.
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -19,6 +19,7 @@ Use elevation-mcp-server for sampled terrain analysis. Obtain place coordinates 
 - Before evaluating a sightline, establish the observer and target positions and their eye or antenna heights above the applicable surface. Do not substitute an absolute elevation for a height above ground.
 - If a sightline crosses water and needs an explicit water level, establish a vertical reference compatible with the sampled terrain before setting it. Zero and a provider choice do not establish compatibility. If the reference cannot be established, state that the water-adjusted clearance remains unresolved.
 - Before concluding a path is clear, inspect the returned verdict, coverage, and spacing notice. A ridge can fall between samples. If the notice flags coarse spacing, raise `samples` up to 250 where possible and report any remaining limitation. A known obstruction can establish blockage despite gaps. Missing data cannot establish clearance. For radio, report geometric and Fresnel verdicts separately, and keep the conclusion limited to sampled terrain at the chosen refraction model.
+- Before interpreting a bathymetry reading, confirm the survey, units, sign convention, vertical reference and missing-data convention from the operator or survey documentation. If any are unknown, report the native value and the unresolved metadata. A negative number alone cannot establish water depth.
 
 ## Workflows
 
@@ -39,3 +40,15 @@ Use the candidate coordinates and an independently resolved lookout or target fo
 Establish antenna heights and frequency for a radio assessment, and use the radio earth model with the Fresnel check. Inspect the Fresnel limiting point independently of the geometric limiting point: they can occur at different positions. A geometrically clear path can still have insufficient Fresnel clearance.
 
 For a water crossing, resolve the water-level reference gate before applying a level. The level floors every sample, including endpoints; check the returned endpoint surfaces and sightline heights when interpreting the result. Preserve the result's height-reference context and source attribution in the assessment.
+
+### Refine a sightline or size a mast
+
+Keep the original endpoints, heights, earth model, frequency, water level and provider when zooming in. Center a distance window on a limiting point or a suspected ridge. Use the distance from the observer, even when refining a previous window. Moving an endpoint changes the chord and the Fresnel zone. For a full check, cover the line with adjoining windows through the reported total distance. Keep track of gaps and report the spacing in each section. One clear window says nothing about the rest of the path.
+
+Read the required heights as alternatives. Each assumes the other mast stays at its requested height. For a single mast across multiple windows, use the largest applicable requirement for that same endpoint and check that every window has coverage. If both heights will change, rerun the link with the proposed pair. Centimeter rounding lets a proposed height clear the sampled terrain. It does not establish survey precision.
+
+### Check an installed bathymetry survey
+
+Look for elevation_get_bathymetry in the connected server’s tool list. If it is absent, a Mapzen point over open water may provide regional seafloor context, but cannot stand in for a named survey. If available, check the actual dataset on each hit against the requested survey. A group can return different child rasters along one transect.
+
+Match the survey metadata to each answering dataset before combining readings. Keep gaps in place. A threshold comparison also needs the same units, sign convention and datum on both sides. Report unresolved comparisons explicitly. The raster alone cannot certify regulatory or navigational clearance.

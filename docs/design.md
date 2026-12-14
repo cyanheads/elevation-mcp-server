@@ -9,7 +9,8 @@
 | `elevation_get_points` | Look up ground elevation at 1–100 coordinates, in meters and feet, with the dataset and resolution behind every point. | `points`, `source` | `readOnlyHint: true`, `openWorldHint: true` |
 | `elevation_get_profile` | Resample a route at evenly spaced points and summarize it: distance, ascent, descent, min/max elevation, steepest grades, plus the per-sample profile unless `include_samples` is false. | `path`, `samples`, `include_samples`, `source` | `readOnlyHint: true`, `openWorldHint: true` |
 | `elevation_get_grid` | Sample a regular node grid over a bounding box; report the highest and lowest sampled points, mean, and relief. | `south`, `west`, `north`, `east`, `rows`, `cols`, `source` | `readOnlyHint: true`, `openWorldHint: true` |
-| `elevation_check_line_of_sight` | Decide whether terrain blocks the sightline between an observer and a target, with earth curvature and refraction; report the minimum clearance and the limiting terrain point, and first Fresnel zone clearance at a given frequency. | `observer`, `target`, `observer_height_m`, `target_height_m`, `earth_model`, `samples`, `water_surface_m`, `frequency_mhz`, `source` | `readOnlyHint: true`, `openWorldHint: true` |
+| `elevation_check_line_of_sight` | Decide whether terrain blocks the sightline between an observer and a target, with earth curvature and refraction; report the minimum clearance and the limiting terrain point, required heights and first Fresnel zone clearance at a given frequency. A window refines part of the same line. | `observer`, `target`, `observer_height_m`, `target_height_m`, `earth_model`, `samples`, `water_surface_m`, `frequency_mhz`, `window_m`, `source` | `readOnlyHint: true`, `openWorldHint: true` |
+| `elevation_get_bathymetry` | Sample an operator-configured self-hosted dataset in native units. | `points` | `readOnlyHint: true`, `openWorldHint: true` |
 
 Auth scopes, for deployments running `MCP_AUTH_MODE=jwt|oauth`: `tool:<tool_name>:read` on each tool.
 
@@ -28,16 +29,16 @@ None.
 Two keyless sources answer the point queries:
 
 - **USGS 3DEP** through the Elevation Point Query Service (EPQS) and the 3DEP ImageServer: the 3D Elevation Program's seamless DEM. Live probes show it answers across the US and its territories (1 m and 5 m lidar-derived rasters, 1/9 and 1/3 arc-second seamless rasters) and across much of Canada and Mexico at 1 arc-second (about 30 m). EPQS takes one point per request, and the ImageServer accepts batches.
-- **Open Topo Data**: the public instance at `api.opentopodata.org`, or an operator's self-hosted instance. The server requests the dataset stack `srtm30m,mapzen`, so each point is answered by SRTM GL1 v3 (1 arc-second, about 30 m, land between 60°N and 56°S) and, where SRTM has no tile, by Mapzen terrain tiles v1.1 (a global 1 arc-second assembly of many sources, covering high latitudes, Antarctica, and ocean bathymetry). Up to 100 points per request.
+- **Open Topo Data**: the public instance at `api.opentopodata.org`, or an operator's self-hosted instance. Terrain queries request the dataset stack `srtm30m,mapzen`, so each point is answered by SRTM GL1 v3 (1 arc-second, about 30 m, land between 60°N and 56°S) and, where SRTM has no tile, by Mapzen terrain tiles v1.1 (a global 1 arc-second assembly of many sources, covering high latitudes, Antarctica, and ocean bathymetry). Up to 100 points per request. A private deployment can also select a separate bathymetry raster.
 
 Audience: outdoor and route planners, drone and aviation dispatchers, civil engineers, hydrologists, radio and telecom planners, and agents doing spatial reasoning over terrain.
 
 ## Requirements
 
 - Read-only and keyless. No caller or operator credentials.
-- Every elevation the server returns names the dataset that produced it (`usgs_3dep`, `srtm30m`, or `mapzen`): per point, per profile sample, per grid cell, per line-of-sight endpoint and limiting point. It also gives that dataset's resolution wherever the dataset has a single one; Mapzen's varies by region, so it is omitted.
+- Every terrain elevation the server returns names the dataset that produced it (`usgs_3dep`, `srtm30m`, or `mapzen`): per point, per profile sample, per grid cell, per line-of-sight endpoint and limiting point. It also gives that dataset's resolution wherever the dataset has a single one; Mapzen's varies by region, so it is omitted.
 - `source: 'auto'` (default) tries USGS 3DEP first and falls back to Open Topo Data only for points 3DEP does not cover. Availability failures do not fall back (Design Decisions §4).
-- Elevations in meters; feet alongside wherever a single value or a summary is reported. Distances in meters, grades in percent. Every numeric output field carries its unit in its name.
+- Terrain elevations in meters; feet alongside wherever a single value or a summary is reported. Distances in meters, grades in percent. Numeric fields name known units. A private survey’s `value` preserves the native reading because its units are unknown.
 - Per-call caps: 100 points; 250 samples or grid cells. One tool call finishes inside a 45 s sampling budget.
 - Upstream etiquette:
   - EPQS: paced at 6 concurrent requests and 10 request starts per second. It publishes no limit; the pacing is sized from measured latency (see API Reference).
@@ -65,7 +66,7 @@ Audience: outdoor and route planners, drone and aviation dispatchers, civil engi
 
 ### Shared input conventions
 
-These schemas live once in `src/mcp-server/tools/shared/inputs.ts` and are reused by every tool.
+The tools share input schemas from `src/mcp-server/tools/shared/inputs.ts`.
 
 **Point object** (`PointSchema`), used by `points[]`, `path[]`, `observer`, `target`:
 
@@ -79,7 +80,7 @@ These schemas live once in `src/mcp-server/tools/shared/inputs.ts` and are reuse
 - Rejected, not normalized: `[lat, lon]` tuples and `"lat,lon"` strings. GeoJSON orders coordinates `[lon, lat]`, so the order cannot be inferred with certainty. Out-of-range values (for example `lon: 200`) are rejected too, not wrapped, since a swapped lat/lon pair produces the same symptom.
 - The coordinate schema takes numbers. MCP argument repair also accepts unambiguous numeric strings for canonical `lat` and `lon` keys.
 
-**`source`** (`SourceSchema`), on every tool:
+**`source`** (`SourceSchema`) applies to the four terrain tools.
 
 | Value | Meaning |
 |:------|:--------|
@@ -98,17 +99,17 @@ These schemas live once in `src/mcp-server/tools/shared/inputs.ts` and are reuse
 
 ### Shared output conventions
 
-- **Provenance**: `dataset` is `'usgs_3dep' | 'srtm30m' | 'mapzen'` on every value with data. `usgs_3dep` comes from EPQS or the 3DEP ImageServer; `srtm30m` and `mapzen` come from Open Topo Data. `resolution_m` is the answering raster's ground spacing in meters:
+- **Provenance**: `dataset` is `'usgs_3dep' | 'srtm30m' | 'mapzen'` on every terrain value with data. `usgs_3dep` comes from EPQS or the 3DEP ImageServer; `srtm30m` and `mapzen` come from Open Topo Data. `resolution_m` is the answering raster's ground spacing in meters:
   - `usgs_3dep`: from the answering USGS raster’s `resolution`, normalized the same way for EPQS and ImageServer samples (Services § `UsgsEpqsClient`).
   - `srtm30m`: 30.9 (1 arc-second of latitude).
   - `mapzen`: omitted. Its 1 arc-second grid is interpolated in places from much coarser sources (about 1.8 km over the open ocean), so no single figure is true.
-- **Rounding**: coordinates 6 decimals; `elevation_m` 2 decimals; `elevation_ft` 1 decimal (international foot, m / 0.3048); distances 1 decimal; grades and clearances 1 decimal (clearance 2); `resolution_m` 1 decimal. EPQS returns 9 decimals, which is far below any DEM's vertical accuracy. Open Topo Data's datasets are integer rasters, so its values arrive as whole meters.
+- **Rounding**: coordinates 6 decimals; `elevation_m` 2 decimals; `elevation_ft` 1 decimal (international foot, m / 0.3048); distances 1 decimal; grades and clearances 1 decimal (clearance 2); `resolution_m` 1 decimal. EPQS returns 9 decimals, which is far below any DEM's vertical accuracy. The public terrain stack returns whole meters. Private survey values retain the precision returned by the instance.
 - **Absent stays absent**: a point or sample with no data omits `elevation_m` / `dataset` / `resolution_m` (grid cells use `null` to keep matrix positions). No value is coerced to 0.
 - **Water**: Mapzen values below 0 m are reported as received, not treated as no data. Over open water they are sea-floor depths, not the water surface. Each tool's notices flag them, and line of sight measures clearance over them to the sea surface (Computation § Line of sight). USGS 3DEP values below 0 m are reported as received too: bay-floor bathymetry where 3DEP carries it (San Francisco Bay, Mobile Bay), dry land below sea level (Death Valley), or a water surface below it (Salton Sea), and EPQS marks none of them as which. Line of sight uses them as received and says so in a notice; its `water_surface_m` sets a water level that every sample is measured to instead (Design Decisions §50).
 - **Acquisition date** (`elevation_get_points`): the 3DEP ImageServer raster catalog’s epoch timestamp, decoded as a UTC `YYYY-MM-DD` date. Omit the field and add a notice when a usable catalog date is unavailable. The result keeps the point’s elevation and other available metadata. The text table prints a dash for an absent date.
   - No upstream error text reaches either surface or the client's log stream. EPQS miss bodies, both providers' error bodies, and a dataset name Open Topo Data was not asked for are replaced by this server's own messages. `ctx.log`, which the client also receives as `notifications/message`, records only their byte length and kind at `debug`; their first 200 characters go to the process log alone (Design Decisions §47). Nor do HTTP reason phrases, raw header text, or redirect targets reach the caller: a failure names an unexpected status by number only. `format()` prints no URLs.
 - **Failure scope**: a coverage miss leaves that point or sample without data. Failed or unresolved ImageServer samples use EPQS, and unavailable catalog dates are omitted with a notice. A required EPQS or Open Topo Data lookup that fails aborts the remaining work and fails the whole call with a declared reason (Design Decisions §23).
-- **Enrichment**: every tool declares `notice`, `attribution`, and `vertical_reference`:
+- **Enrichment**: each terrain tool declares `notice`, `attribution`, and `vertical_reference`:
   - `notice: z.string().optional()` (kind `notice`): the fragments listed per tool. All conditions are evaluated, and matching fragments are joined with a space in the order listed.
   - `vertical_reference: z.string()`, required, rendered with the `Vertical reference` enrichment trailer on both surfaces. One contextual entry per answering dataset: public SRTM uses EGM96; NAVD88 is typical for 3DEP in the conterminous US, but the exact returned raster reference is unverified and can vary elsewhere; Mapzen and self-hosted Open Topo Data references are unknown/variable. No-data-only results establish no height reference. Heights are returned without transformation; mixed datasets are not normalized to a common datum. Sources: [USGS SRTM specification](https://www.usgs.gov/centers/eros/science/usgs-eros-archive-digital-elevation-shuttle-radar-topography-mission-srtm), [USGS DEM reference FAQ](https://www.usgs.gov/faqs/what-projection-horizontal-datum-vertical-datum-and-resolution-a-usgs-digital-elevation-model).
   - `attribution: z.string()`, **required**, rendered with `enrichmentTrailer: { attribution: { label: 'Sources' } }`. The handler writes it with `ctx.enrich({ attribution: attributionFor(samples) })` immediately after the sampler resolves, before any `ctx.fail` check or notice branch, so every success path carries it. `attributionFor()` (`src/services/elevation/attribution.ts`) joins one line per dataset that answered at least one value, in this order:
@@ -170,6 +171,15 @@ These schemas live once in `src/mcp-server/tools/shared/inputs.ts` and are reuse
 | `sampling_deadline_exceeded` | `Timeout` | The call's 45 s sampling budget ran out (a retry deadline, or a wait in either provider's request queue), or the USGS 3DEP lookups other calls had queued, plus this call's, would not drain within the calls' budgets, so it sent none and `data.retryAfter` gives the seconds until the queued lookups drain. The message and `data.provider` (`usgs_3dep` or `opentopodata`) name the provider it ran out waiting on (Design Decisions §45 for the refusal). | `If the budget ran out waiting on USGS 3DEP, re-call elevation_get_points with fewer points, since each 3DEP point is its own upstream request, or, when the error carries retryAfter (other calls held 3DEP), retry it after that many seconds; if it ran out waiting on Open Topo Data, retry in a minute, or re-call it with source usgs_3dep for points inside USGS 3DEP coverage.` | `thrownBy: 'service'` |
 
 No caller-input reasons: input shape is enforced by the schema, and a miss is a result, not an error.
+
+### `elevation_get_bathymetry`
+
+This read-only tool is disabled unless the operator names one dataset on a self-hosted instance. It accepts the same `points` input as `elevation_get_points`, with the same prefix validation, counts and `next_offset` continuation. Callers cannot supply a host or change the dataset.
+
+- `requested_dataset` identifies the configured dataset. Each `ok` point retains its coordinates, the answering `dataset` and the signed, finite raster `value`. A null reading yields `no_data` without a value. The operator must configure NODATA in the source raster.
+- The text and structured results identify units, sign convention and vertical reference as unknown. A dataset name cannot establish these properties, water coverage or clearance against a chart datum.
+- Query the named dataset directly. Open Topo Data expands a group into its child rasters before sampling. If any hit names a different dataset, check `GET /datasets` once within the sampling deadline and require every hit to name a listed child of that group. Never fall back to the terrain stack or USGS.
+- Failures use `opentopodata_config_rejected`, `opentopodata_unavailable`, `opentopodata_rate_limited` or `sampling_deadline_exceeded`. Missing data alone is a successful point result.
 
 ### `elevation_get_profile`
 
@@ -293,7 +303,7 @@ The 250-cell product limit is enforced in the handler (`ctx.fail('too_many_cells
 
 ### `elevation_check_line_of_sight`
 
-**Description:** "Check whether terrain blocks the straight sightline between an observer and a target, each at a height above the ground, accounting for earth curvature and atmospheric refraction. Returns a verdict of clear, blocked, or indeterminate (when samples along the line have no data), the minimum clearance and the terrain point that limits it, and the first obstruction from the observer when blocked. With frequency_mhz, it also reports first Fresnel zone clearance against the 60% free-space bar. Where Mapzen reports sea-floor depth over open water, clearance is measured to the sea surface; USGS 3DEP values below 0 m (bay floor in some bays, or dry land) count as received unless water_surface_m sets a water level. Models terrain only: buildings and vegetation are not modeled beyond what the elevation source itself captures, and a ridge narrower than the reported sample spacing can be missed. To see the terrain between the points, call elevation_get_profile on the same two points."
+**Description.** Evaluate terrain and optional Fresnel clearance between two fixed endpoints, with earth curvature, refraction and water handling. Return the first obstruction, limiting points and the height needed at either end. A closed window can refine one section on the same sightline. The result describes sampled terrain and can miss narrower ridges, vegetation or structures.
 
 | Param | Type | Maps to | Notes |
 |:------|:-----|:--------|:------|
@@ -302,7 +312,8 @@ The 250-cell product limit is enforced in the handler (`ctx.fail('too_many_cells
 | `observer_height_m` | `blankAsUnset(z.number().min(0).max(10000).default(1.7))` | eye or antenna height | `.describe('Observer eye or antenna height above ground, meters (default 1.7, standing eye height).')` |
 | `target_height_m` | `blankAsUnset(z.number().min(0).max(10000).default(0))` | target height | `.describe('Target height above ground, meters (default 0, the ground itself). Set it for a tower, building top, or second antenna.')` |
 | `earth_model` | `z.preprocess(normalizeEarthModel, z.enum(['flat','geometric','optical','radio']).default('optical'))`; `normalizeEarthModel` maps `''` to `undefined`, then trims and lowercases | refraction coefficient κ | `.describe('Earth model: flat ignores curvature; geometric applies curvature without refraction; optical applies standard visible-light refraction (coefficient 0.13, default); radio applies the standard 4/3-earth radio refraction (coefficient 0.25).')` |
-| `samples` | `sampleCountInput(3, 'elevation_check_line_of_sight')` | sample count | `.describe('Evenly spaced terrain samples along the line, endpoints included (3–250, default 100). Spacing is reported; a ridge narrower than it can be missed.')` |
+| `samples` | `sampleCountInput(3, 'elevation_check_line_of_sight')` | total count | Includes both original endpoints and both window bounds, counting shared endpoints once. |
+| `window_m` | optional `{ start_m, end_m }` | closed interval in meters from the observer | 0 ≤ start < end ≤ D. An end equal to the reported `distance_m` denotes the target. |
 | `water_surface_m` | `blankAsUnset(z.number().min(-500).max(9000).optional())` | water level `w` | Every sample's surface is the higher of its elevation and this level, replacing the default Mapzen 0 m floor. Requires a vertical reference compatible with the sampled terrain; choosing zero or source opentopodata alone does not establish compatibility. No datum conversion. −500 clears the Dead Sea shore; 9,000 is the plausibility ceiling. |
 | `frequency_mhz` | `blankAsUnset(z.number().min(30).max(300000).optional())` | link frequency `f` | `.describe('Radio frequency in MHz (30–300,000; 5800 for 5.8 GHz). When set, the result adds first Fresnel zone clearance against the 60% free-space bar; pair it with earth_model radio.')`. 30 MHz is the floor of ITU-R P.526-16 §4's obstacle-diffraction data; 300 GHz is the top of the EHF band. |
 | `source` | `SourceSchema` | routing | |
@@ -313,6 +324,8 @@ The 250-cell product limit is enforced in the handler (`ctx.fail('too_many_cells
 |:------|:-----|:------|
 | `verdict` | `'clear' \| 'blocked' \| 'indeterminate'` | See Computation § Line of sight. |
 | `distance_m` | number | Great-circle distance observer→target. |
+| `window_m` | `{ start_m, end_m }`, optional | Echoes a supplied interval. Distances keep the original observer as their origin. |
+| `required_heights` | `{ observer_height_m, target_height_m, fresnel_observer_height_m?, fresnel_target_height_m? }`, optional | Minimum passing whole-centimeter heights in meters above each modeled surface, changing one endpoint at a time. Absent when all interiors lack data. Fresnel fields require a frequency. |
 | `observer`, `target` | `{ lat, lon, ground_elevation_m, surface_elevation_m, height_above_ground_m, sightline_elevation_m, dataset, resolution_m? }` | `ground_elevation_m` as received; `surface_elevation_m` is the higher of the ground and `water_surface_m` when set, otherwise the ground, or 0 where a Mapzen value below 0 marks open water; `sightline_elevation_m` = surface + height. |
 | `min_clearance_m`, `min_clearance_ft` | number, optional | Smallest clearance over interior samples with data (negative = surface above the sightline). Absent when no interior sample has data. A positive clearance shows as at least 0.01 m and 0.1 ft, here and in every terrain point's `clearance_m` (Design Decisions §52). |
 | `limiting_point` | `{ lat, lon, distance_from_observer_m, terrain_elevation_m, surface_elevation_m, curvature_bulge_m, sightline_elevation_m, clearance_m, dataset, resolution_m? }`, optional | The interior sample with the minimum clearance. |
@@ -322,20 +335,23 @@ The 250-cell product limit is enforced in the handler (`ctx.fail('too_many_cells
 | `earth_model` | enum | Applied value. |
 | `refraction_coefficient` | number, optional | κ; absent for `flat`. |
 | `effective_earth_radius_m` | number, optional | `R / (1 − κ)`; absent for `flat`. |
-| `sample_interval_m` | number | `distance_m / (samples − 1)`. |
+| `sample_interval_m` | number | Spacing between consecutive samples in the evaluated interval. Excludes the gaps to anchors outside it. |
 | `samples`, `samples_with_data`, `missing_samples` | number | Endpoints included. |
 | `datasets_used` | `{ usgs_3dep, srtm30m, mapzen }` | Per-sample counts; every returned location (endpoints, limiting point, first obstruction) carries its own `dataset`. |
 | `source_mode` | enum | |
 
-`format()`: the verdict as a heading, then observer and target lines, distance, minimum clearance (m and ft) with the limiting point, the first obstruction when blocked, obstructed samples, the Fresnel line (frequency, verdict, minimum ratio) and the Fresnel limiting point with its zone radius when `fresnel` is present, the earth model with κ and effective radius, sampling and coverage, and datasets.
+`format()`: the verdict as a heading, then observer and target lines, distance, minimum clearance (m and ft) with the limiting point, the first obstruction when blocked, obstructed samples, the Fresnel line (frequency, verdict, minimum ratio) and the Fresnel limiting point with its zone radius when `fresnel` is present, the earth model with κ and effective radius, sampling and coverage, and datasets. A requested window and any required heights appear alongside the verdict and measurements.
 
 **Notice fragments:**
 
 | Condition | Fragment |
 |:----------|:---------|
 | Requested `samples` exceeds 250 | `Samples clamped from {requested} to the 250-sample cap.` |
-| `verdict` is `clear` or `indeterminate` and `sample_interval_m` exceeds both 30 m and 20 times the finest answering resolution | Warn that a ridge can fall between samples. Below the cap, suggest increasing `samples` up to 250. At the cap, qualify the verdict as applying at the sampled points. |
-| `verdict = indeterminate` (the bracketed clause only when `source_mode ≠ auto`) | `{k} interior samples have no data and no sample with data blocks the line, so the sightline cannot be confirmed clear; check the gap with elevation_get_profile on the same two points[, or re-call elevation_check_line_of_sight with source auto to query both providers].` |
+| Partial window | State that the verdict and required heights cover only the window and that terrain outside it was not evaluated. |
+| Consecutive samples share rounded coordinates | Explain that six-decimal coordinates share a lookup. |
+| Required height above 10,000 m | Identify each height that exceeds the input range. |
+| `verdict` is `clear` or `indeterminate` and `sample_interval_m` exceeds both 30 m and 20 times the finest answering resolution | Warn that a ridge can fall between samples. Below the cap, suggest increasing `samples` up to 250. At the cap, qualify the verdict as applying at the sampled points and suggest refining a window. |
+| Missing interior samples | Limit the height estimates to known samples even when blocked. For an indeterminate verdict explain that the gaps prevent confirmation. Suggest `source: auto` when a provider was forced. |
 | `verdict = clear` and `min_clearance_m < 2` | `Minimum clearance is under 2 m at {d} m from the observer; DEM vertical error, vegetation, and structures can close a margin that small.` |
 | `verdict = clear` and `fresnel.verdict = insufficient` | `The sightline clears the terrain but not 60% of the first Fresnel zone at {f} MHz: at {d} m from the observer it clears {ratio} of the zone's {r} m radius, so expect diffraction loss.` (`{d}`, `{ratio}`, `{r}` from `fresnel.limiting_point` and `fresnel.min_clearance_ratio`) |
 | `usgs_3dep` and an Open Topo Data dataset both used | `The line crosses the USGS 3DEP coverage edge ({a} samples from USGS 3DEP, {b} from Open Topo Data); clearances compare terrain of different resolution and surface model.` |
@@ -351,6 +367,7 @@ Counts agree in number (`1 sample lies`, `1 USGS 3DEP sample lies below 0 m and 
 |:-------|:-----|:-----|:---------|:------|
 | `same_endpoints` | `ValidationError` | Observer and target are under 1 m apart. | `Observer and target are the same point or under 1 m apart. Move one so the two points are at least a meter apart, or use elevation_get_points for a single location.` | `severity: 'notice'` |
 | `sightline_too_long` | `ValidationError` | Observer and target are more than 1,000 km apart. Checked before any upstream request; the message gives the distance in km. | `Observer and target are more than 1,000 km apart, past the longest sightline this tool evaluates. Re-call elevation_check_line_of_sight with points under 1,000 km apart, or call elevation_get_profile on the same two points for the terrain along a longer route.` | `severity: 'notice'` |
+| `invalid_window` | `ValidationError` | Invalid distance interval or too few samples for both bounds and anchors. | Check the full link distance and allow at least four samples for a strictly interior window. | Before any upstream call. |
 | `endpoint_no_data` | `NotFound` | The observer's or target's own sample has no data, so its sightline height is unknown. Dynamic message names which endpoint. | `The observer or target has no elevation data in any queried dataset. If the call used source usgs_3dep or opentopodata, re-call elevation_check_line_of_sight with source auto to query both providers; under auto, no dataset this server queries covers that endpoint, so check it with elevation_get_points to confirm.` | `severity: 'notice'` |
 | `sampling_deadline_exceeded` | `Timeout` | 45 s budget spent, or refused with `data.retryAfter` before EPQS fallback while other calls held the queue (as `elevation_get_points`). | `If the budget ran out waiting on USGS 3DEP, re-call elevation_check_line_of_sight with fewer samples, or retry after the indicated number of seconds when the error carries retryAfter. If it ran out waiting on Open Topo Data, retry in a minute or re-call with source usgs_3dep for a line inside USGS 3DEP coverage.` | `thrownBy: 'service'` |
 | `usgs_unavailable`, `opentopodata_unavailable`, `opentopodata_rate_limited`, `opentopodata_daily_limit`, `opentopodata_config_rejected` | as `elevation_get_points` | | Same recovery strings, naming `elevation_check_line_of_sight`. | as `elevation_get_points` |
@@ -377,7 +394,7 @@ Pure functions in `src/services/elevation/geometry.ts`, no I/O, unit-tested agai
 **Line of sight** (`elevation_check_line_of_sight`):
 
 1. `D = haversine(A, B)`; `D < 1 m` → `same_endpoints`; `D > 1,000 km` → `sightline_too_long` (Design Decisions §44).
-2. Samples `i = 0…n−1` at `d_i = i·D/(n−1)` on the great circle A→B (same slerp). `e_i` = terrain elevation at sample i, as received.
+2. Samples `i = 0…n−1` at `d_i = i·D/(n−1)` on the great circle A→B (same slerp). `e_i` = terrain elevation at sample i, as received. For a window, reserve a position for each original endpoint outside it, then distribute the remaining positions evenly across both bounds. Strictly interior windows thus require at least four samples. Keep the original D and absolute distances throughout. Only the two original endpoints are excluded from the interior set.
 3. `e_0` or `e_{n−1}` missing → `endpoint_no_data`.
 4. Surface: with `water_surface_m = w` set, `s_i = max(e_i, w)` for every sample and dataset (Design Decisions §50). Unset, `s_i = 0` when sample i's dataset is `mapzen` and `e_i < 0` (open water, Design Decisions §25), otherwise `s_i = e_i`, so a `usgs_3dep` or `srtm30m` value below 0 stays as received. Reported as `surface_elevation_m`.
 5. Sightline endpoints: `z_A = s_0 + h_obs`, `z_B = s_{n−1} + h_tgt`; sightline at sample i: `z_i = z_A + (z_B − z_A)·d_i/D`.
@@ -389,6 +406,7 @@ Pure functions in `src/services/elevation/geometry.ts`, no I/O, unit-tested agai
 11. First Fresnel zone, only with `frequency_mhz = f` (ITU-R P.526-16 §2.1, n = 1): wavelength `λ = 299.792458 / f` m; at each interior sample with data, radius `r_i = √(λ·d_i·(D − d_i)/D)` and ratio `q_i = c_i / r_i`, so the earth model's bulge and the step-4 surface carry through.
 12. Fresnel verdict: `insufficient` if any `q_i < 0.6` (every geometric obstruction has `q_i ≤ 0`); `sufficient` if every interior sample has data and every `q_i ≥ 0.6`; otherwise `indeterminate`. 0.6 is the free-space criterion of ITU-R P.530-19 §2.2.2. Decided on unrounded ratios; a ratio under 0.6 is never displayed as 0.6 (Design Decisions §52).
 13. Fresnel `limiting_point` = argmin `q_i` (first on ties), often not the geometric limiting point, since `r_i` peaks mid-path; `min_clearance_ratio = q` there.
+14. For either endpoint, let `w_i` be `(D − d_i)/D` for the observer or `d_i/D` for the target. A change of Δ meters to that endpoint alone adds `w_i·Δ` to clearance. Across all known interior samples find the smallest nonnegative whole-centimeter height satisfying `c_i + w_i·Δ > 0` for terrain, or `c_i + w_i·Δ ≥ 0.6·r_i` for Fresnel. Use unrounded clearances. A result above 10,000 m exceeds the accepted input range and must remain visible.
 
 Golden values for tests (midpoint of a 50 km line, `d = D − d = 25 km`): `b = 49.05 m` geometric, `42.67 m` optical, `36.79 m` radio. Sea-surface case: a 50 km line between two 0 m `mapzen` endpoints over a −50 m `mapzen` sea floor, observer 1.7 m, target 0 m, `optical`: the midpoint surface is 0 m, so `c ≈ 0.85 − 42.67 < 0` and the verdict is `blocked` (against the sea floor it would read clear). The same line with `usgs_3dep` endpoints and a −50 m `usgs_3dep` midpoint reads `clear` at `c = 8.18 m` unset and `blocked` at `c = −41.82 m` with `water_surface_m: 0`. First Fresnel zone radius: 11.37 m at the midpoint of a 10 km line at 5,800 MHz and 6.82 m 1 km from either end; 40.81 m at the midpoint of a 20 km line at 900 MHz.
 
@@ -397,6 +415,7 @@ Golden values for tests (midpoint of a 50 km line, `d = D − d = 25 km`): `b = 
 | Tool | Served cap | ImageServer | EPQS | Open Topo Data |
 |:-----|:-----------|:------------|:-----|:---------------|
 | `elevation_get_points` | 100 points | At most one raster catalog query | Up to one request per unique 3DEP point | Up to 1 request |
+| `elevation_get_bathymetry` | 100 points | None | None | One dataset request and, for a different answering name, one membership check |
 | `elevation_get_profile`, `elevation_get_grid`, `elevation_check_line_of_sight` | 250 samples or cells | Up to five 3DEP batches of 50 | Up to one request per unique 3DEP point left unanswered by the batches | Up to 3 requests |
 
 `source: usgs_3dep` sends no Open Topo Data requests. `source: opentopodata` sends no USGS requests. All phases share a 45 s budget. EPQS and Open Topo Data can retry each transient failure up to twice. The public Open Topo Data instance’s daily limit counts each attempt, including retries.
@@ -407,10 +426,10 @@ Golden values for tests (midpoint of a 50 km line, `d = D − d = 25 km`): `b = 
 |:--------|:------|:--------|
 | `UsgsEpqsClient` (`src/services/usgs-epqs/usgs-epqs-client.ts`) | `GET https://epqs.nationalmap.gov/v1/json` | `ElevationSampler` |
 | `UsgsImageServer` (`src/services/usgs-epqs/usgs-image-server.ts`) | `POST …/3DEPElevation/ImageServer/getSamples` and `POST …/query` | `ElevationSampler` |
-| `OpenTopoDataClient` (`src/services/opentopodata/opentopodata-client.ts`) | `POST {OPENTOPODATA_BASE_URL}/v1/srtm30m,mapzen` | `ElevationSampler` |
-| `ElevationSampler` (`src/services/elevation/elevation-sampler.ts`) | Routing, coverage envelope, dedupe, 3DEP admission and per-call window, chunking, deadline, provenance, error normalization | All four tools |
+| `OpenTopoDataClient` (`src/services/opentopodata/opentopodata-client.ts`) | Terrain stack, private bathymetry and dataset membership checks | `ElevationSampler` |
+| `ElevationSampler` (`src/services/elevation/elevation-sampler.ts`) | Routing, coverage envelope, dedupe, 3DEP admission and per-call window, chunking, deadline, provenance, error normalization | All tools |
 | `geometry` (`src/services/elevation/geometry.ts`) | Pure math (Computation) | Profile, grid, line-of-sight tools |
-| `attributionFor` (`src/services/elevation/attribution.ts`) | Attribution text per dataset, including the Mapzen block | All four tools |
+| `attributionFor` (`src/services/elevation/attribution.ts`) | Attribution text per dataset, including the Mapzen block | Four terrain tools |
 
 Init/accessor pattern: `createApp({ setup })` creates one provider transport and passes its fetch to `initElevationServices()`, which builds the clients, their pacers, and the sampler. Node owns an Undici `Agent({ allowH2: false })`, excluding the HTTP/2 idle-reaper path without changing the global dispatcher; Bun keeps native fetch and does not import Undici. The clients use TLS verification, signals, manual redirects, bounded body reads, and pacing within the sampling budget. EPQS and Open Topo Data also retry transient failures. Teardown disposes every pacer and awaits the owned dispatcher closing. `getElevationSampler()` runs at request time. All clients send `User-Agent: elevation-mcp-server`.
 
@@ -459,12 +478,13 @@ Init/accessor pattern: `createApp({ setup })` creates one provider transport and
 
 ### `OpenTopoDataClient`
 
-- Request: `POST {baseUrl}/v1/srtm30m,mapzen`, headers `Content-Type: application/json` and `Accept: application/json`. Body exactly `{"locations":"{lat},{lon}|{lat},{lon}|…","interpolation":"bilinear"}`, each coordinate printed to 6 decimals, latitude first, at most 100 locations (the sampler chunks).
+- Terrain request: `POST {baseUrl}/v1/srtm30m,mapzen`, headers `Content-Type: application/json` and `Accept: application/json`. Body exactly `{"locations":"{lat},{lon}|{lat},{lon}|…","interpolation":"bilinear"}`, each coordinate printed to 6 decimals, latitude first, at most 100 locations (the sampler chunks).
+  - For terrain and bathymetry, send a longitude that rounds to `180.000000` as `-180.000000`. Validate the location echo against the transmitted pair. This keeps opposite edges of a split grid consistent without changing path geometry, USGS routing or reported coordinates.
   - The upstream reads each JSON value through Python `str()`. So `locations` must be this pipe-delimited string: an array would arrive as its Python repr and fail to parse.
   - `nodata_value` is never sent: JSON `null` would arrive as the string `None`, and the upstream default (`null`) is what the client wants.
   - `interpolation` is sent explicitly so a self-hosted instance cannot differ from the documented default.
   - Unknown keys are silently ignored upstream (verified), so the body is built from these two keys only.
-- Dataset stack: for each point the upstream queries `srtm30m`, then `mapzen`, returns the first non-null value, and names the dataset that answered.
+- Terrain stack: for each point the upstream queries `srtm30m`, then `mapzen`, returns the first non-null value, and names the dataset that answered.
 - Plain-fetch boundary with an injected `fetch`, per-attempt timer `min(15,000 ms, remaining)`, `redirect: 'manual'` (Design Decisions §46). Accept-list and mapping (bodies are `{"status","error"}` JSON, verified live and in the upstream source):
 
   | Status | Handling |
@@ -481,7 +501,7 @@ Init/accessor pattern: `createApp({ setup })` creates one provider transport and
   The 429 branch is designed from the published limits. The public instance's limit response was not reproduced, since that requires exceeding the limits; verify its status and body when one is first observed.
 - Body read under a **64 KiB** ceiling for 200 responses (observed 14.9 KB at 100 locations, about 149 bytes per result); error bodies under 4 KiB.
 - 200 parse: `{ status: 'OK', results: [{ dataset, elevation, location: { lat, lng } }] }`. `results.length` must equal the request length, and each `location.lat` / `location.lng` must match the sent coordinate at that index within 1e−6; otherwise the response is mis-shaped. Parse by key; the upstream sorts keys.
-  - `elevation` a number within the plausibility range (the −12,000 m floor to the 9,000 m ceiling) → hit. `dataset` must be `srtm30m` or `mapzen`: any other name is a configuration rejection, and a missing or non-string `dataset` is mis-shaped. `resolution_m` is 30.9 for `srtm30m` and omitted for `mapzen`.
+  - For terrain, `elevation` a number within the plausibility range (the −12,000 m floor to the 9,000 m ceiling) → hit. `dataset` must be `srtm30m` or `mapzen`: any other name is a configuration rejection, and a missing or non-string `dataset` is mis-shaped. `resolution_m` is 30.9 for `srtm30m` and omitted for `mapzen`.
   - `elevation: null`, or a number outside the plausibility range → miss. `dataset` is then ignored: the upstream still names the last dataset whose bounds held the point, even though that dataset had no value.
 - Upstream text in the logs: an unparseable or not-`OK` 200 body, an unrequested dataset name, and a 400's `error` text reach `ctx.log` only as a byte length and a kind (`not_json`, `no_ok_status_or_results`, `unrequested_dataset`, `config_rejection`, `request_rejected`) at `debug`; only the process log gets the first 200 characters (Design Decisions §47).
 - Resilience: `withRetry(fn, { maxRetries: 2, baseDelayMs: 1,000, maxDelayMs: 8,000, deadlineMs: remaining, signal })` around pacing + fetch + read + classify.
@@ -509,7 +529,8 @@ Every seam is a constructor option, never an env var:
 
 | Env Var | Required | Description |
 |:--------|:---------|:------------|
-| `OPENTOPODATA_BASE_URL` | No | Base URL of the Open Topo Data instance. Default `https://api.opentopodata.org`, the public instance, paced to its published limits. Any other URL is treated as the operator's own instance, called with 4 concurrent requests and no rate windows. That instance must serve datasets named `srtm30m` and `mapzen` and allow at least 100 locations per request. A blank value means unset. |
+| `OPENTOPODATA_BASE_URL` | No | Base URL of the Open Topo Data instance. Default `https://api.opentopodata.org`, the public instance, paced to its published limits. Any other URL is treated as the operator's own instance, called with 4 concurrent requests and no rate windows. Terrain requests require the instance to serve datasets named `srtm30m` and `mapzen` and allow at least 100 locations per request. A blank value means unset. |
+| `OPENTOPODATA_BATHYMETRY_DATASET` | No | One dataset name from the self-hosted instance. Blank or unset disables the tool. A nonblank name requires a private base URL. |
 | `ELEVATION_REPAIR_OPTIONAL_SCALARS` | No | Defaults to `true`. Set `false` to disable repair of optional numeric and boolean strings. |
 | `ELEVATION_CLAMP_LIMITS` | No | Defaults to `true`. Set `false` to reject profile or sightline counts above 250. |
 
@@ -523,11 +544,11 @@ Pacing, served caps, and the sampling budget are constants. The two `ELEVATION_`
 
 ## Server Instructions
 
-[`src/mcp-server/server-instructions.ts`](../src/mcp-server/server-instructions.ts) builds the initialization text. It includes the public-instance limits sentence only for the public Open Topo Data hostname. The instruction tests enforce the 2,048-character limit in both forms.
+[`src/mcp-server/server-instructions.ts`](../src/mcp-server/server-instructions.ts) builds the initialization text. It includes the public-instance limits sentence only for the public Open Topo Data hostname. The instruction tests enforce the 2,048-character limit with and without bathymetry. Only enabled deployments advertise the private lookup to clients.
 
 ## Implementation Order
 
-1. **Config and server setup.** `server-config.ts` (one env var); `createApp({ name: 'elevation-mcp-server', title: 'elevation-mcp-server', tools, instructions, setup, teardown })`: identity is `name` + `title` only, both exactly `elevation-mcp-server`, with no `websiteUrl`, `description`, or `icons`. Remove the scaffold's echo tool, echo app tool, echo resources, and echo prompt, with their tests. Sync `server.json`, `manifest.json`, and both plugin manifests for the env var.
+1. **Config and server setup.** Parse server configuration and register the tools and guide with `createApp`. Keep `name` and `title` equal to `elevation-mcp-server`. Mirror environment variables in the package and plugin manifests.
 2. **Geometry module** with golden-value unit tests. No dependencies, and it grounds every computed tool.
 3. **Shared input schemas and format helpers**: `PointSchema`, `SourceSchema`, `blankAsUnset`, `boundedArray`, `inlineText()`, `attributionFor()` with the Mapzen block.
 4. **`UsgsEpqsClient`** and **`OpenTopoDataClient`** with recorded-fixture tests (fetch mock), including every miss text, every status branch, and the daily-limit mapping.
@@ -536,12 +557,13 @@ Pacing, served caps, and the sampling budget are constants. The two `ELEVATION_`
 7. **`elevation_get_profile`**.
 8. **`elevation_check_line_of_sight`**.
 9. **`elevation_get_grid`**.
+10. **`elevation_get_bathymetry`** with configured and disabled deployments.
 
-No terrain-record resources or prompts. The published elevation-guide is served as a skill resource through `createApp({ skills: 'skills' })`. Each step is testable on its own; steps 6–9 each add a contract test per declared reason and one asserting `attribution` on every success path.
+No terrain-record resources or prompts. The published elevation-guide is served as a skill resource through `createApp({ skills: 'skills' })`. Each step is testable on its own; steps 6–10 each add a contract test per declared reason and one asserting `attribution` on every success path.
 
 ## Workflow Analysis
 
-Every tool runs the same sampler pipeline; the profile, grid, and line-of-sight tools add pure geometry before and after.
+The four terrain tools share the provider routing below. A bathymetry call queries only the configured dataset through Open Topo Data.
 
 `elevation_get_profile` (`auto`, 250 samples, route partly outside 3DEP):
 
@@ -613,6 +635,8 @@ A typical cross-tool chain: resolve a trailhead and a summit to coordinates (any
 51. **First Fresnel zone clearance is an opt-in ratio against a fixed 0.6 bar, beside the geometric verdict.** Radio planners need to know whether 60% of the first Fresnel zone clears (ITU-R P.530-19 §2.2.2), and the zone is widest mid-path, so the sample that limits it is often not the geometric limiting point. `frequency_mhz` adds `fresnel` with each interior sample's `clearance_m / r₁`, reusing the clearances already computed, so the earth model and the water-surface rule (§50) carry through at no upstream cost. Its verdict words, `sufficient` and `insufficient`, cannot be read as the geometric `clear` or `blocked`, and missing data makes it `indeterminate` exactly as it does the geometric verdict. The bar is fixed rather than an input, since the reported ratio already serves a planner applying P.530's other bars (1.0 at median k); diffraction loss, a custom k factor, and clutter heights stay out of scope.
 52. **A displayed value never lands on the other side of its verdict's bar.** Verdicts are decided on unrounded values and the outputs are rounded, so a clearance under 5 mm displayed as `0`, which `limiting_point` says means blocked, beside `clear`, and a Fresnel ratio from 0.595 up to 0.6 displayed as `0.6` beside `insufficient`. A value strictly on the side its bar does not belong to now shows at least one display step past the bar: a positive clearance as at least 0.01 m and 0.1 ft, a ratio under 0.6 as at most 0.59. Values on the bar's own side (clearances of 0 and below, ratios of 0.6 and above) round as before. Clamping changes only those narrow bands, where flooring would move exact values (0.58 floors to 0.57 in IEEE doubles) and every golden.
 53. **Batch spatially related 3DEP samples.** Computed tools send adjacent points to the ImageServer so many points over one raster can share a request. Spot heights can be scattered across many rasters, so they keep the EPQS path. The batch phase has its own short deadline to leave time for EPQS fallback on unresolved points.
+54. **Keep survey values separate from terrain.** A private raster can use different units, signs and datums. Exposing its native values through a dedicated point tool preserves the terrain contracts and prevents it from entering route or clearance calculations.
+55. **Refine a sightline without moving the endpoints.** A new chord changes both the earth bulge and the Fresnel radius. A window retains both anchors and spends the remaining sample budget inside the interval. Required heights use every measured obstruction because the lever arm depends on position.
 
 ## Known Limitations
 
@@ -620,7 +644,7 @@ A typical cross-tool chain: resolve a trailhead and a summit to coordinates (any
 - **Hosted global coverage.** A hosted deployment sends every user's requests from one address, so on the public instance its whole user base shares 1,000 requests a day: about 1,000 point lookups, or 333 full 250-sample calls, and as few as 111 when retries spend requests too. One caller can spend the shared day in about 18 minutes at the 1.1 s gap. For up to 24 h after, every call that needs Open Topo Data fails with `opentopodata_daily_limit`, including an `auto` call inside 3DEP coverage with a single 3DEP miss. Global answers on a hosted deployment are therefore best-effort; its own Open Topo Data instance (`OPENTOPODATA_BASE_URL`; MIT-licensed, Docker, loaded with the `srtm30m` and `mapzen` datasets) removes the cap.
 - **No per-caller limits in the server.** A stateless deployment without auth has no caller identity, so the server paces each upstream for the whole process and cannot ration one caller against another: a caller sending many heavy calls at once slows USGS 3DEP for every caller, gets other callers' heavy calls refused until its lookups drain, and can spend the public Open Topo Data day.
 - **Global resolution.** SRTM is a 30 m radar surface model. Mapzen's 1 arc-second grid is interpolated in places from coarser sources (GMTED2010 at 7.5 arc-seconds over parts of the high latitudes, ETOPO1 at about 1.8 km over the open ocean). So outside 3DEP coverage, profile ascent is underestimated and line of sight misses terrain narrower than the source's true resolution.
-- **Whole-meter values.** Open Topo Data's datasets are integer rasters, and the upstream rounds the bilinear result to the nearest meter. Ascent and descent over gentle terrain from Open Topo Data therefore include 1 m quantization steps.
+- **Whole-meter values.** The public Open Topo Data terrain datasets are integer rasters, and the upstream rounds the bilinear result to the nearest meter. Ascent and descent over gentle terrain from Open Topo Data therefore include 1 m quantization steps.
 - **Water.**
   - SRTM reports water inside a land tile as 0 m (Puget Sound returns 0).
   - Beyond SRTM tiles, Mapzen reports sea-floor depth (open Pacific −4,389 m), and points, profiles, and grids include it.

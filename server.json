@@ -44,10 +44,16 @@
         },
         {
           "name": "OPENTOPODATA_BASE_URL",
-          "description": "Base URL of the Open Topo Data instance used outside USGS 3DEP coverage. Defaults to the public instance, paced to its published limits; any other URL is treated as a self-hosted instance, which must serve the srtm30m and mapzen datasets and accept at least 100 locations per request.",
+          "description": "Open Topo Data instance URL. Terrain lookups require srtm30m and mapzen. Allow 100 locations per request. Defaults to the rate-limited public instance.",
           "format": "string",
           "isRequired": false,
           "default": "https://api.opentopodata.org"
+        },
+        {
+          "name": "OPENTOPODATA_BATHYMETRY_DATASET",
+          "description": "Name of one bathymetry raster on a self-hosted Open Topo Data instance. Leave blank to disable elevation_get_bathymetry.",
+          "format": "string",
+          "isRequired": false
         }
       ],
       "transport": {
@@ -118,10 +124,16 @@
         },
         {
           "name": "OPENTOPODATA_BASE_URL",
-          "description": "Base URL of the Open Topo Data instance used outside USGS 3DEP coverage. Defaults to the public instance, paced to its published limits; any other URL is treated as a self-hosted instance, which must serve the srtm30m and mapzen datasets and accept at least 100 locations per request.",
+          "description": "Open Topo Data instance URL. Terrain lookups require srtm30m and mapzen. Allow 100 locations per request. Defaults to the rate-limited public instance.",
           "format": "string",
           "isRequired": false,
           "default": "https://api.opentopodata.org"
+        },
+        {
+          "name": "OPENTOPODATA_BATHYMETRY_DATASET",
+          "description": "Name of one bathymetry raster on a self-hosted Open Topo Data instance. Leave blank to disable elevation_get_bathymetry.",
+          "format": "string",
+          "isRequired": false
         }
       ],
       "transport": {

@@ -49,7 +49,13 @@
     "OPENTOPODATA_BASE_URL": {
       "type": "string",
       "title": "Open Topo Data base URL",
-      "description": "Base URL of a self-hosted Open Topo Data instance, used outside USGS 3DEP coverage. It must serve the srtm30m and mapzen datasets and accept at least 100 locations per request. Leave blank to use the public instance at https://api.opentopodata.org, paced under its published limits.",
+      "description": "Open Topo Data instance URL. Terrain lookups require srtm30m and mapzen. Allow 100 locations per request. Leave blank for the rate-limited public instance at https://api.opentopodata.org.",
+      "default": ""
+    },
+    "OPENTOPODATA_BATHYMETRY_DATASET": {
+      "type": "string",
+      "title": "Bathymetry dataset",
+      "description": "Name of one bathymetry raster on a self-hosted Open Topo Data instance. Leave blank to disable elevation_get_bathymetry.",
       "default": ""
     }
   },
@@ -63,6 +69,7 @@
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
         "OPENTOPODATA_BASE_URL": "${user_config.OPENTOPODATA_BASE_URL}",
+        "OPENTOPODATA_BATHYMETRY_DATASET": "${user_config.OPENTOPODATA_BATHYMETRY_DATASET}",
         "ELEVATION_REPAIR_OPTIONAL_SCALARS": "${user_config.ELEVATION_REPAIR_OPTIONAL_SCALARS}",
         "ELEVATION_CLAMP_LIMITS": "${user_config.ELEVATION_CLAMP_LIMITS}"
       }

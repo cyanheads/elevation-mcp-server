@@ -2,9 +2,9 @@
 
 **Server:** elevation-mcp-server
 **Version:** 0.3.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -114,61 +114,27 @@ export const getPointsTool = tool('elevation_get_points', {
 
 Conventions this surface holds to, and that a new tool inherits:
 
-- **Every elevation comes from `ElevationSampler`.** Computed tools call `sample(points, source, ctx, 'computed')` to try 3DEP ImageServer batches first and use EPQS for unanswered positions. Spot heights use EPQS followed by a bounded raster catalog lookup. The sampler owns coverage routing, dedupe, EPQS admission and its 6-lookup window, Open Topo Data chunks of 100, the 45 s budget, and error normalization.
-- **Shared inputs live in `tools/shared/inputs.ts`.** Use `PointSchema` for coordinates, `SourceSchema` for provider selection, `blankAsUnset` for optional scalars, and `boundedArray` for point lists. Mark numeric and boolean fields eligible for repair explicitly. Profile and sightline use `tools/shared/sample-count.ts` to validate and disclose requests served at the 250-sample cap.
+- **Every elevation comes from `ElevationSampler`.** Computed tools call `sample(points, source, ctx, 'computed')` to try 3DEP ImageServer batches first and use EPQS for unanswered positions. Spot heights use EPQS followed by a bounded raster catalog lookup. The sampler owns coverage routing, dedupe, EPQS admission and its 6-lookup window, Open Topo Data chunks of 100, the 45 s budget, and error normalization. `sampleBathymetry` uses only the configured private dataset and keeps its signed values in native units.
+- **Shared inputs live in `tools/shared/inputs.ts`.** Use `PointSchema` for coordinates, `SourceSchema` for terrain provider selection, `blankAsUnset` for optional scalars, and `boundedArray` for point lists. Mark numeric and boolean fields eligible for repair explicitly. Profile and sightline use `tools/shared/sample-count.ts` to validate and disclose requests served at the 250-sample cap.
 - **Attribution is required enrichment.** Each tool declares `notice` (optional) then `attribution` (required, rendered as the `Sources:` trailer), and writes `attribution` immediately after the sampler resolves, before any `ctx.fail` or notice branch, so every success path carries it. Notice fragments are joined, in the order `docs/design.md` lists them, into one `ctx.enrich.notice()` call.
-- **Error contracts are inline per tool.** The six service reasons carry `thrownBy: 'service'` and a recovery naming the tool itself; handler reasons (`degenerate_path`, `no_coverage`, `invalid_bbox`, `too_many_cells`, `same_endpoints`, `sightline_too_long`, `endpoint_no_data`) go through `ctx.fail`.
+- **Error contracts are inline per tool.** Applicable service reasons carry `thrownBy: 'service'` and a recovery naming the tool itself; handler reasons (`degenerate_path`, `no_coverage`, `invalid_bbox`, `too_many_cells`, `same_endpoints`, `sightline_too_long`, `invalid_window`, `endpoint_no_data`) go through `ctx.fail`.
 - **Absent stays absent.** A point or sample without data omits `elevation_m`, `dataset`, and `resolution_m`; grid cells use `null` to keep matrix positions. Spot heights carry a UTC `YYYY-MM-DD` `acquisition_date` when the raster catalog supplies one. Missing dates omit the field and add a notice while preserving the elevation.
 - **Geometry is pure.** `src/services/elevation/geometry.ts` does no I/O and reports degenerate inputs as values (`kind: 'degenerate'`, `kind: 'endpoint_no_data'`) that each tool maps to its own reason.
 - **`docs/design.md` is the spec.** Tool contracts, notice fragments, recovery strings, and the design decisions behind them live there; keep it in step when a contract changes.
 
 ### Resource / Prompt
 
-This server serves `skills/elevation-guide/SKILL.md` through the framework's Skills extension and the `skill://elevation-guide/SKILL.md` resource. It defines no terrain-record resources or prompts. The guide carries coordinate-provenance and interpretation gates for agents chaining terrain calls; tool descriptions and server instructions retain the per-call contracts.
+This server serves `skills/elevation-guide/SKILL.md` through the framework's Skills extension and the `skill://elevation-guide/SKILL.md` resource. It defines no terrain-record resources or prompts. The guide carries coordinate-provenance and interpretation gates for agents chaining terrain and private survey calls; tool descriptions and server instructions retain the per-call contracts.
 
 ### Server config
 
-```ts
-// src/config/server-config.ts — lazy-parsed, separate from framework config
-import { z } from '@cyanheads/mcp-ts-core';
-import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
+The server-specific schema and environment mapping live in [`src/config/server-config.ts`](src/config/server-config.ts). `OPENTOPODATA_BATHYMETRY_DATASET` enables the private tool for one installed dataset. It requires a self-hosted `OPENTOPODATA_BASE_URL` without a query or fragment.
 
-/** The public Open Topo Data instance, used when `OPENTOPODATA_BASE_URL` is unset. */
-export const PUBLIC_OPENTOPODATA_BASE_URL = 'https://api.opentopodata.org';
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`OPENTOPODATA_BASE_URL`) not the path (`openTopoDataBaseUrl`). It loads `.env` before parsing. A `ConfigurationError` in `setup()` gets a startup banner. This server reads config at module scope, so a failure exits with the raw stack. The public instance gets the pacers sized to its published limits (one request in flight, starts 1.1 s apart, 1,000 per trailing 24 hours); any other host is the operator's instance and gets 4 concurrent requests with no rate windows. Pacing, caps, and the budget are constants, not configuration.
 
-const ServerConfigSchema = z.object({
-  repairOptionalScalars: z.stringbool().default(true),
-  clampLimits: z.stringbool().default(true),
-  openTopoDataBaseUrl: z
-    .preprocess(
-      (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
-      z.url({ protocol: /^https?$/ }).default(PUBLIC_OPENTOPODATA_BASE_URL),
-    )
-    .describe(
-      'Base URL of the Open Topo Data instance. Any URL other than the public instance is treated as a self-hosted instance.',
-    ),
-});
+Adding a variable means updating the schema in `src/config/server-config.ts`, `.env.example`, `server.json` (`environmentVariables[]` in both package entries), `manifest.json` (`user_config` + `mcp_config.env`), `.claude-plugin/plugin.json` (`userConfig` + `env`), `.codex-plugin/mcp.json` (`env_vars`), and the README configuration table. `lint:packaging` fails on a manifest mismatch.
 
-export type ServerConfig = z.infer<typeof ServerConfigSchema>;
-
-let _config: ServerConfig | undefined;
-
-/** Parses the server's env vars once, on first use. */
-export function getServerConfig(): ServerConfig {
-  _config ??= parseEnvConfig(ServerConfigSchema, {
-    repairOptionalScalars: 'ELEVATION_REPAIR_OPTIONAL_SCALARS',
-    clampLimits: 'ELEVATION_CLAMP_LIMITS',
-    openTopoDataBaseUrl: 'OPENTOPODATA_BASE_URL',
-  });
-  return _config;
-}
-```
-
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`OPENTOPODATA_BASE_URL`) not the path (`openTopoDataBaseUrl`). Throws `ConfigurationError`, which the framework prints as a clean startup banner. The public instance gets the pacers sized to its published limits (one request in flight, starts 1.1 s apart, 1,000 per trailing 24 hours); any other host is the operator's instance and gets 4 concurrent requests with no rate windows. Pacing, caps, and the budget are constants, not configuration.
-
-Adding a variable means updating the schema above, `.env.example`, `server.json` (`environmentVariables[]` in both package entries), `manifest.json` (`user_config` + `mcp_config.env`), `.claude-plugin/plugin.json` (`userConfig` + `env`), `.codex-plugin/mcp.json` (`env_vars`), and the README configuration table. `lint:packaging` fails on a manifest mismatch.
-
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off` and rejects anything else, so `=false` actually disables.
+For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
 ### Server identity and instructions
 
@@ -182,18 +148,22 @@ await createApp({
   name: 'elevation-mcp-server',
   title: 'elevation-mcp-server',
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: allToolDefinitions,
+  skills: 'skills',
   instructions: buildServerInstructions(config),
-  setup() {
-    initElevationServices(config);
+  async setup() {
+    providerTransport = await createProviderTransport();
+    initElevationServices(config, { fetch: providerTransport.fetch });
   },
-  teardown() {
+  async teardown() {
     disposeElevationServices();
+    await providerTransport?.close();
   },
 });
 ```
 
-The instructions are built from config before `createApp()` loads `.env`, so `src/index.ts` calls `process.loadEnvFile()` first (variables already set win; a missing file is the normal case). `buildServerInstructions()` (`src/mcp-server/server-instructions.ts`) appends the public Open Topo Data limits sentence only when `OPENTOPODATA_BASE_URL` points at the public instance, since it would misstate a deployment pointed at its own.
+`buildServerInstructions()` (`src/mcp-server/server-instructions.ts`) appends the public Open Topo Data limits sentence only when `OPENTOPODATA_BASE_URL` points at the public instance, since it would misstate a deployment pointed at its own.
 
 `instructions` is optional server-level orientation, sent on every `initialize` as session-level context. Use it for deployment guidance (connection aliases, regional notes, scope hints) instead of repeating the same context across tool descriptions. Client adoption is uneven, but there's no downside when set.
 
@@ -236,7 +206,7 @@ Handlers receive a unified `ctx` object. Key properties:
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -268,7 +238,7 @@ throw new Error('Item not found');           // → NotFound
 throw new Error('Invalid query format');     // → ValidationError
 
 // McpError — when no factory exists for the code
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 throw new McpError(JsonRpcErrorCode.InitializationFailed, 'Connection failed', { pool: 'primary' });
 ```
 
@@ -280,9 +250,9 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 
 ```text
 src/
-  index.ts                              # createApp() entry point — four tools, instructions, service lifecycle
+  index.ts                              # createApp() entry point — terrain tools and optional bathymetry, instructions, service lifecycle
   config/
-    server-config.ts                    # OPENTOPODATA_BASE_URL (Zod schema)
+    server-config.ts                    # Open Topo Data settings and scalar handling
   mcp-server/
     server-instructions.ts              # Server instructions, built from config
     tools/
@@ -291,6 +261,7 @@ src/
         [tool-name].tool.ts             # One file per elevation_* tool
       shared/
         inputs.ts                       # PointSchema, SourceSchema, blankAsUnset, boundedArray
+        point-page.ts                   # Shared point prefix validation and continuation
         sample-count.ts                 # Profile and sightline request validation and served cap
         outputs.ts                      # DatasetsUsedSchema, ResolutionRangeSchema, provenance summaries
         format.ts                       # inlineText() and count wording for format() and notices
@@ -390,7 +361,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -412,11 +383,11 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips four classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs at each package root (`framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md`) and `SKILL.md` files anywhere (nested runtime modules such as the SDK's `dist/ext/skills/` stay in the bundle); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; and build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources. A server using DataCanvas therefore ships a portable bundle without the DuckDB native — `@duckdb/node-api` is an optional peer loaded lazily, so canvas tools report an actionable install hint and every other tool works normally. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
+`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package is runtime code and stays); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources; and dependency test suites — a `test/`, `tests/`, or `__tests__/` directory at a package's root, and `*.test.*` and `*.spec.*` scripts anywhere (a `tests/` deeper in a package can be runtime code and stays). A server using DataCanvas therefore ships a portable bundle without the DuckDB native — `@duckdb/node-api` is an optional peer loaded lazily, so canvas tools report an actionable install hint and every other tool works normally. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges** (Claude Desktop `.mcpb`, Cursor, VS Code) and the `base64` / `encodeURIComponent` config-generation commands are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
 
 ---
 
@@ -458,7 +429,7 @@ security: false                            # optional — true ONLY for a source
 ```ts
 // Framework — z is re-exported, no separate zod import needed
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 
 // Server's own code — via path alias
 import { getElevationSampler } from '@/services/elevation/elevation-sampler.js';
@@ -468,7 +439,7 @@ import { getElevationSampler } from '@/services/elevation/elevation-sampler.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
@@ -478,12 +449,12 @@ import { getElevationSampler } from '@/services/elevation/elevation-sampler.js';
 - [ ] If wrapping external API: normalization and `format()` preserve uncertainty; do not fabricate facts from missing upstream data
 - [ ] If wrapping external API: tests include at least one sparse payload case with omitted upstream fields
 - [ ] Registered in `allToolDefinitions` (`src/mcp-server/tools/definitions/index.ts`)
-- [ ] Elevations come from `getElevationSampler().sample()`; every value with data carries its `dataset`, plus `resolution_m` where the dataset has a single resolution
+- [ ] Terrain elevations come from `getElevationSampler().sample()`; every value with data carries its `dataset`, plus `resolution_m` where the dataset has a single resolution
 - [ ] `attribution` written with `ctx.enrich` right after sampling, before any `ctx.fail`, so every success path carries its `Sources:` line
-- [ ] Coordinates use `PointSchema`, every tool takes `SourceSchema`, and optional inputs are wrapped in `blankAsUnset`
+- [ ] Coordinates use `PointSchema`, terrain tools take `SourceSchema`, and optional inputs are wrapped in `blankAsUnset`
 - [ ] A changed contract is reflected in `docs/design.md` and the README Capability reference
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
-- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, Cursor, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
+- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`

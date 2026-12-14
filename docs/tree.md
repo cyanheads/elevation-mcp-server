@@ -1,6 +1,6 @@
 # elevation-mcp-server - Directory Structure
 
-Generated on: 2026-11-11 09:01:21
+Generated on: 2026-12-14 23:01:34
 
 ```text
 elevation-mcp-server/
@@ -147,6 +147,7 @@ elevation-mcp-server/
 │   │   ├── tools/
 │   │   │   ├── definitions/
 │   │   │   │   ├── check-line-of-sight.tool.ts
+│   │   │   │   ├── get-bathymetry.tool.ts
 │   │   │   │   ├── get-grid.tool.ts
 │   │   │   │   ├── get-points.tool.ts
 │   │   │   │   ├── get-profile.tool.ts
@@ -155,6 +156,7 @@ elevation-mcp-server/
 │   │   │       ├── format.ts
 │   │   │       ├── inputs.ts
 │   │   │       ├── outputs.ts
+│   │   │       ├── point-page.ts
 │   │   │       └── sample-count.ts
 │   │   └── server-instructions.ts
 │   ├── services/
@@ -199,9 +201,11 @@ elevation-mcp-server/
 │   │   ├── format.test.ts
 │   │   └── inputs.test.ts
 │   └── tools/
+│       ├── antimeridian.test.ts
 │       ├── check-line-of-sight.tool.test.ts
 │       ├── computed-tools.errors.test.ts
 │       ├── error-contracts.test.ts
+│       ├── get-bathymetry.tool.test.ts
 │       ├── get-grid.tool.test.ts
 │       ├── get-points.tool.test.ts
 │       ├── get-profile.tool.test.ts
@@ -217,6 +221,7 @@ elevation-mcp-server/
 ├── bun.lock
 ├── bunfig.toml
 ├── CHANGELOG.md
+├── CITATION.cff
 ├── CLAUDE.md
 ├── devcheck.config.json
 ├── Dockerfile
@@ -229,6 +234,7 @@ elevation-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
