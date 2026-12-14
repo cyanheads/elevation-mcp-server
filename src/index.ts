@@ -17,17 +17,6 @@ import {
   type ProviderTransport,
 } from './services/shared/provider-fetch.js';
 
-/**
- * The instructions are built from config before `createApp()` loads `.env`,
- * so load it here first. Variables already set are never overridden; a
- * missing file is the normal case.
- */
-try {
-  process.loadEnvFile();
-} catch (error) {
-  if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-}
-
 const config = getServerConfig();
 let providerTransport: ProviderTransport | undefined;
 
@@ -35,6 +24,7 @@ await createApp({
   name: 'elevation-mcp-server',
   title: 'elevation-mcp-server',
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: allToolDefinitions,
   skills: 'skills',
   instructions: buildServerInstructions(config),
