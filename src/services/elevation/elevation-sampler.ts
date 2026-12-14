@@ -11,7 +11,10 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { McpError, timeout } from '@cyanheads/mcp-ts-core/errors';
 import type { ServerConfig } from '@/config/server-config.js';
-import { OpenTopoDataClient } from '@/services/opentopodata/opentopodata-client.js';
+import {
+  OpenTopoDataClient,
+  type RasterReading,
+} from '@/services/opentopodata/opentopodata-client.js';
 import {
   EPQS_MAX_CONCURRENT,
   EPQS_STARTS_PER_SECOND,
@@ -86,6 +89,7 @@ export function insideCoverageEnvelope({ lat, lon }: LatLon): boolean {
 
 /** Constructor options; every seam is injectable for tests. */
 export interface ElevationSamplerOptions {
+  bathymetryDataset?: string | undefined;
   /** Per-call budget in ms; defaults to {@link SAMPLING_BUDGET_MS}. */
   budgetMs?: number;
   epqs: UsgsEpqsClient;
@@ -115,6 +119,7 @@ export interface ElevationSamplerOptions {
  * - the abort reason, unchanged, when `ctx.signal` was aborted.
  */
 export class ElevationSampler {
+  readonly #bathymetryDataset: string | undefined;
   readonly #budgetMs: number;
   readonly #epqs: UsgsEpqsClient;
   readonly #imageServer: UsgsImageServer;
@@ -124,6 +129,7 @@ export class ElevationSampler {
   readonly #openTopoData: OpenTopoDataClient;
 
   constructor(options: ElevationSamplerOptions) {
+    this.#bathymetryDataset = options.bathymetryDataset;
     this.#epqs = options.epqs;
     this.#imageServer = options.imageServer;
     this.#openTopoData = options.openTopoData;
@@ -134,6 +140,43 @@ export class ElevationSampler {
   /** Whether Open Topo Data results use the public instance's published rasters. */
   get publicOpenTopoData(): boolean {
     return this.#openTopoData.publicInstance;
+  }
+
+  /** One point page fits one POST. A composite's source check shares the remaining budget. */
+  async sampleBathymetry(points: readonly LatLon[], ctx: Context) {
+    const name = this.#bathymetryDataset;
+    if (!name) throw new Error('Bathymetry sampling is disabled.');
+    const startedAt = this.#now();
+    const { entries, byInput } = dedupe<RasterReading>(points);
+    const { signal } = ctx;
+    try {
+      const readings = await this.#openTopoData.lookupBathymetry(
+        entries.map((entry) => entry.point),
+        name,
+        () => {
+          signal.throwIfAborted();
+          const budgetMs = startedAt + this.#budgetMs - this.#now();
+          if (budgetMs <= 0) throw this.#deadlineExceeded(startedAt, 'opentopodata');
+          return { ctx, signal, budgetMs };
+        },
+      );
+      signal.throwIfAborted();
+      entries.forEach((entry, index) => {
+        entry.answer = readings[index];
+      });
+    } catch (error) {
+      if (!signal.aborted && isBudgetExpiry(error))
+        throw this.#deadlineExceeded(startedAt, 'opentopodata', error);
+      throw error;
+    }
+    return {
+      requested_dataset: name,
+      points: byInput.map(({ point, answer }) =>
+        answer
+          ? { ...point, status: 'ok' as const, ...answer }
+          : { ...point, status: 'no_data' as const },
+      ),
+    };
   }
 
   /** Computed calls try batch sampling first. Point calls also look up raster dates. */
@@ -322,8 +365,8 @@ export class ElevationSampler {
 }
 
 /** One unique (6-decimal) coordinate and what the providers said about it. */
-interface Entry {
-  answer?: ElevationValue;
+interface Entry<T = ElevationValue> {
+  answer?: T | undefined;
   needsOpenTopoData: boolean;
   point: LatLon;
 }
@@ -332,21 +375,21 @@ interface Entry {
  * Rounds coordinates to 6 decimals and dedupes. `entries` holds each unique
  * point once, in first-seen order; `byInput[i]` is the entry for input point i.
  */
-function dedupe(points: readonly LatLon[]): { byInput: Entry[]; entries: Entry[] } {
-  const entries: Entry[] = [];
-  const byKey = new Map<string, Entry>();
+function dedupe<T = ElevationValue>(
+  points: readonly LatLon[],
+): { byInput: Entry<T>[]; entries: Entry<T>[] } {
+  const byKey = new Map<string, Entry<T>>();
   const byInput = points.map((point) => {
     const rounded = { lat: roundTo(point.lat, 6), lon: roundTo(point.lon, 6) };
     const key = `${rounded.lat},${rounded.lon}`;
     let entry = byKey.get(key);
     if (!entry) {
       entry = { point: rounded, needsOpenTopoData: false };
-      entries.push(entry);
       byKey.set(key, entry);
     }
     return entry;
   });
-  return { entries, byInput };
+  return { entries: [...byKey.values()], byInput };
 }
 
 /**
@@ -417,7 +460,7 @@ let _services: ElevationServices | undefined;
  * Called from `createApp({ setup })`; `fetch` is the handler-level test seam.
  */
 export function initElevationServices(
-  config: Pick<ServerConfig, 'openTopoDataBaseUrl'>,
+  config: Pick<ServerConfig, 'openTopoDataBaseUrl' | 'bathymetryDataset'>,
   { fetch = globalThis.fetch }: { fetch?: typeof globalThis.fetch } = {},
 ): void {
   const epqs = new UsgsEpqsClient({ fetch });
@@ -427,7 +470,12 @@ export function initElevationServices(
     epqs,
     imageServer,
     openTopoData,
-    sampler: new ElevationSampler({ epqs, imageServer, openTopoData }),
+    sampler: new ElevationSampler({
+      epqs,
+      imageServer,
+      openTopoData,
+      bathymetryDataset: config.bathymetryDataset,
+    }),
   };
 }
 

@@ -1,6 +1,6 @@
 /**
- * @fileoverview Open Topo Data point elevations from the dataset stack
- * `srtm30m,mapzen`: up to 100 points per POST, paced to the public instance's
+ * @fileoverview Open Topo Data terrain and private bathymetry lookups.
+ * Up to 100 points per POST, paced to the public instance's
  * published limits (or freely on a self-hosted instance), retried, and
  * classified per point into a hit or a coverage miss.
  * @module services/opentopodata/opentopodata-client
@@ -22,12 +22,7 @@ import {
   type Pacer,
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
-import type {
-  Dataset,
-  LatLon,
-  ProviderCallOptions,
-  ProviderLookup,
-} from '@/services/elevation/types.js';
+import type { LatLon, ProviderCallOptions, ProviderLookup } from '@/services/elevation/types.js';
 import { isPlausibleElevation } from '@/services/elevation/units.js';
 import {
   discardBody,
@@ -54,9 +49,18 @@ const MAX_RETRY_AFTER_S = 86_400;
 /** 400 `error` texts that mean the instance lacks a dataset or caps locations under 100. */
 const CONFIG_REJECTION_PREFIXES = ['Dataset', 'No valid dataset', 'Too many locations'];
 
+/** Values in an operator's native units. Only a JSON null denotes a miss. */
+export type RasterReading = { dataset: string; value: number } | null;
+
+interface Query<T> {
+  body?: string;
+  decode: (results: unknown[]) => T[];
+  path: string;
+}
+
 /** True when `baseUrl` points at the public instance, which gets the published-limit pacers. */
 export function isPublicOpenTopoDataInstance(baseUrl: string): boolean {
-  return new URL(baseUrl).hostname === PUBLIC_HOST;
+  return new URL(baseUrl).hostname.replace(/\.$/, '') === PUBLIC_HOST;
 }
 
 /**
@@ -126,14 +130,16 @@ interface DailyLimitRefusal {
  */
 export class OpenTopoDataClient {
   readonly #dailyPacer: Pacer | undefined;
-  readonly #endpoint: string;
+  readonly #baseUrl: string;
   readonly #fetch: typeof globalThis.fetch;
   readonly #pacer: Pacer;
   readonly #publicInstance: boolean;
 
   constructor(options: OpenTopoDataClientOptions) {
-    const baseUrl = options.baseUrl.replace(/\/+$/, '');
-    this.#endpoint = `${baseUrl}/v1/${DATASET_STACK}`;
+    let end = options.baseUrl.length;
+    while (options.baseUrl[end - 1] === '/') end--;
+    const baseUrl = options.baseUrl.slice(0, end);
+    this.#baseUrl = baseUrl;
     this.#fetch = options.fetch;
     this.#publicInstance = isPublicOpenTopoDataInstance(baseUrl);
     this.#pacer = options.pacer ?? createOpenTopoDataPacer(baseUrl);
@@ -147,17 +153,79 @@ export class OpenTopoDataClient {
   }
 
   /** Looks up 1–100 points in one request; coordinates are sent at 6 decimals. */
-  async lookup(
+  async lookup(points: readonly LatLon[], options: ProviderCallOptions): Promise<ProviderLookup[]> {
+    const readings = await this.#request(pointQuery(points), options);
+    const { ctx } = options;
+    return readings.map((reading, index): ProviderLookup => {
+      if (!reading) return { kind: 'miss' };
+      const { dataset, value: elevation } = reading;
+      if (dataset !== 'srtm30m' && dataset !== 'mapzen') {
+        logUpstreamText(ctx, 'Open Topo Data named a dataset that was not requested', {
+          index,
+          kind: 'unrequested_dataset',
+          text: dataset,
+        });
+        throw configRejected(
+          200,
+          `The ${SERVICE} instance answered with a dataset this server did not ask for (result ${index}; it requested ${DATASET_STACK}); check how the instance at OPENTOPODATA_BASE_URL defines those datasets.`,
+        );
+      }
+      return {
+        kind: 'hit',
+        value: {
+          dataset,
+          elevation_m: elevation,
+          ...(dataset === 'srtm30m' && { resolution_m: SRTM_RESOLUTION_M }),
+        },
+      };
+    });
+  }
+
+  /** A single configured dataset can expand to children. Verify every different source against the same instance. */
+  async lookupBathymetry(
     points: readonly LatLon[],
-    { budgetMs, ctx, signal }: ProviderCallOptions,
-  ): Promise<ProviderLookup[]> {
+    name: string,
+    options: () => ProviderCallOptions,
+  ): Promise<RasterReading[]> {
+    const readings = await this.#request(pointQuery(points, name), options());
+    if (readings.some((reading) => reading && reading.dataset !== name)) {
+      const children = await this.#request(
+        {
+          path: '/datasets',
+          decode(results) {
+            const dataset = results.find((row) => isRecord(row) && row.name === name);
+            if (!isRecord(dataset)) return [];
+            const children: unknown = dataset.child_datasets;
+            if (
+              !Array.isArray(children) ||
+              !children.every((child: unknown): child is string => typeof child === 'string')
+            )
+              throw unavailable(`${SERVICE} returned an invalid child dataset list.`);
+            return children;
+          },
+        },
+        options(),
+      );
+      const verified = new Set(children);
+      for (const reading of readings) {
+        if (reading && !verified.has(reading.dataset))
+          throw configRejected(
+            200,
+            `The ${SERVICE} response names a dataset outside the configured bathymetry dataset. Check OPENTOPODATA_BATHYMETRY_DATASET and the instance's /datasets listing.`,
+          );
+      }
+    }
+    return readings;
+  }
+
+  async #request<T>(query: Query<T>, { budgetMs, ctx, signal }: ProviderCallOptions): Promise<T[]> {
     try {
       return await withRetry(
         async (attempt) => {
-          const outcome = await this.#pacer.run(
-            (runSignal) => this.#paced(points, runSignal, attempt.remainingMs, ctx),
-            { signal: attempt.signal, maxWaitMs: attempt.remainingMs },
-          );
+          const outcome = await this.#pacer.run((runSignal) => this.#paced(query, runSignal, ctx), {
+            signal: attempt.signal,
+            maxWaitMs: attempt.remainingMs,
+          });
           if (!Array.isArray(outcome)) throw dailyLimitError(outcome.retryAfter);
           return outcome;
         },
@@ -194,15 +262,14 @@ export class OpenTopoDataClient {
    * the `opentopodata_daily_limit` error would close the request pacer's 429
    * cooldown gate, though no upstream answered.
    */
-  async #paced(
-    points: readonly LatLon[],
+  async #paced<T>(
+    query: Query<T>,
     signal: AbortSignal,
-    remainingMs: number,
     ctx: Context,
-  ): Promise<ProviderLookup[] | DailyLimitRefusal> {
-    if (!this.#dailyPacer) return this.#attempt(points, signal, remainingMs, ctx);
+  ): Promise<T[] | DailyLimitRefusal> {
+    if (!this.#dailyPacer) return this.#attempt(query, signal, ctx);
     try {
-      return await this.#dailyPacer.run(() => this.#attempt(points, signal, remainingMs, ctx), {
+      return await this.#dailyPacer.run(() => this.#attempt(query, signal, ctx), {
         signal,
       });
     } catch (error) {
@@ -214,36 +281,25 @@ export class OpenTopoDataClient {
     }
   }
 
-  #attempt(
-    points: readonly LatLon[],
-    signal: AbortSignal,
-    remainingMs: number,
-    ctx: Context,
-  ): Promise<ProviderLookup[]> {
-    const sent = points.map((point) => ({ lat: point.lat.toFixed(6), lon: point.lon.toFixed(6) }));
-    const body = JSON.stringify({
-      locations: sent.map((point) => `${point.lat},${point.lon}`).join('|'),
-      interpolation: 'bilinear',
-    });
+  #attempt<T>(query: Query<T>, signal: AbortSignal, ctx: Context): Promise<T[]> {
     const fetchImpl = this.#fetch;
 
     return runTimedAttempt(
       async (attemptSignal) => {
-        const response = await fetchImpl(this.#endpoint, {
-          method: 'POST',
+        const response = await fetchImpl(this.#baseUrl + query.path, {
+          ...(query.body === undefined ? { method: 'GET' } : { method: 'POST', body: query.body }),
           headers: {
             Accept: 'application/json',
             'Content-Type': 'application/json',
             'User-Agent': USER_AGENT,
           },
-          body,
           redirect: 'manual',
           signal: attemptSignal,
         });
         const { status } = response;
         if (status === 200) {
           const text = await readBoundedText(response, MAX_BODY_BYTES);
-          return parseResults(text, sent, ctx);
+          return query.decode(parseResults(text, ctx));
         }
         if (status < 300) {
           await discardBody(response);
@@ -273,26 +329,13 @@ export class OpenTopoDataClient {
         await discardBody(response);
         throw error;
       },
-      { service: SERVICE, signal, timeoutMs: Math.min(ATTEMPT_TIMEOUT_MS, remainingMs) },
+      // withRetry owns the total deadline via signal. Duplicating it here can mislabel expiry as an outage.
+      { service: SERVICE, signal, timeoutMs: ATTEMPT_TIMEOUT_MS },
     );
   }
 }
 
-/**
- * Parses a 200: `{ status: 'OK', results: [{ dataset, elevation, location: { lat, lng } }] }`,
- * one result per sent location in order, each echoing its coordinate. A null
- * or implausible (below the floor, above the ceiling) elevation is a miss, and
- * its `dataset` is ignored: the upstream names the last dataset whose bounds
- * held the point even when that dataset had no value. A hit naming a dataset
- * this server did not request means a misconfigured instance
- * (`opentopodata_config_rejected`, not retried); anything else is mis-shaped
- * and retried as transient. Upstream text reaches only the process log.
- */
-function parseResults(
-  text: string | undefined,
-  sent: readonly { lat: string; lon: string }[],
-  ctx: Context,
-): ProviderLookup[] {
+function parseResults(text: string | undefined, ctx: Context): unknown[] {
   if (text === undefined)
     throw unavailable(`${SERVICE} returned a response larger than ${MAX_BODY_BYTES} bytes.`);
   let parsed: unknown;
@@ -312,50 +355,56 @@ function parseResults(
     });
     throw unavailable(`${SERVICE} returned a response without an OK status and a results list.`);
   }
-  const { results } = parsed;
-  if (results.length !== sent.length) {
-    throw unavailable(
-      `${SERVICE} returned a results list whose length (${results.length}) does not match the number of locations sent (${sent.length}).`,
-    );
-  }
-  return sent.map((location, index): ProviderLookup => {
-    const result: unknown = results[index];
-    if (!isRecord(result) || !echoesLocation(result.location, location)) {
-      throw unavailable(
-        `${SERVICE} result ${index} does not match the location sent at that position.`,
-      );
-    }
-    const { dataset, elevation } = result;
-    if (elevation === null || (typeof elevation === 'number' && !isPlausibleElevation(elevation))) {
-      return { kind: 'miss' };
-    }
-    if (typeof elevation !== 'number') {
-      throw unavailable(`${SERVICE} result ${index} carries a non-numeric elevation.`);
-    }
-    if (typeof dataset !== 'string') {
-      throw unavailable(`${SERVICE} result ${index} does not name the dataset that answered it.`);
-    }
-    if (dataset !== 'srtm30m' && dataset !== 'mapzen') {
-      logUpstreamText(ctx, 'Open Topo Data named a dataset that was not requested', {
-        index,
-        kind: 'unrequested_dataset',
-        text: dataset,
-      });
-      throw configRejected(
-        200,
-        `The ${SERVICE} instance answered with a dataset this server did not ask for (result ${index}; it requested ${DATASET_STACK}); check how the instance at OPENTOPODATA_BASE_URL defines those datasets.`,
-      );
-    }
-    const answered: Dataset = dataset;
-    return {
-      kind: 'hit',
-      value: {
-        dataset: answered,
-        elevation_m: elevation,
-        ...(answered === 'srtm30m' && { resolution_m: SRTM_RESOLUTION_M }),
-      },
-    };
+  return parsed.results;
+}
+
+/** Validate the exact coordinates sent, including order and repeated wire locations. */
+function pointQuery(points: readonly LatLon[], bathymetryDataset?: string): Query<RasterReading> {
+  const terrain = bathymetryDataset === undefined;
+  const sent = points.map((point) => {
+    // The public rasters disagree at the two spellings of the same meridian.
+    const lon = point.lon.toFixed(6);
+    return { lat: point.lat.toFixed(6), lon: lon === '180.000000' ? '-180.000000' : lon };
   });
+  const body = JSON.stringify({
+    locations: sent.map((point) => `${point.lat},${point.lon}`).join('|'),
+    interpolation: 'bilinear',
+  });
+  return {
+    path: `/v1/${terrain ? DATASET_STACK : encodeURIComponent(bathymetryDataset)}`,
+    body,
+    decode(results) {
+      if (results.length !== sent.length) {
+        throw unavailable(
+          `${SERVICE} returned a results list whose length (${results.length}) does not match the number of locations sent (${sent.length}).`,
+        );
+      }
+      return sent.map((location, index): RasterReading => {
+        const result: unknown = results[index];
+        if (!isRecord(result) || !echoesLocation(result.location, location)) {
+          throw unavailable(
+            `${SERVICE} result ${index} does not match the location sent at that position.`,
+          );
+        }
+        const { dataset, elevation } = result;
+        if (
+          elevation === null ||
+          (terrain && typeof elevation === 'number' && !isPlausibleElevation(elevation))
+        ) {
+          return null;
+        }
+        if (typeof elevation !== 'number' || !Number.isFinite(elevation)) {
+          throw unavailable(`${SERVICE} result ${index} carries a non-numeric elevation.`);
+        }
+        if (typeof dataset !== 'string' || (!terrain && !dataset.trim())) {
+          throw unavailable(
+            `${SERVICE} result ${index} does not name the dataset that answered it.`,
+          );
+        }
+        return { dataset, value: elevation };
+      });
+    },
+  };
 }
 
 function echoesLocation(echo: unknown, sent: { lat: string; lon: string }): boolean {

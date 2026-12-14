@@ -7,12 +7,19 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { agree, countOf, inlineText } from '@/mcp-server/tools/shared/format.js';
-import { boundedArray, PointSchema, SourceSchema } from '@/mcp-server/tools/shared/inputs.js';
+import { SourceSchema } from '@/mcp-server/tools/shared/inputs.js';
 import {
   providerSplit,
   summarizeProvenance,
   VerticalReferenceSchema,
 } from '@/mcp-server/tools/shared/outputs.js';
+import {
+  formatProgress,
+  PointsSchema,
+  pointProgress,
+  progressSchema,
+  servedPoints,
+} from '@/mcp-server/tools/shared/point-page.js';
 import { attributionFor, verticalReferenceFor } from '@/services/elevation/attribution.js';
 import { getElevationSampler } from '@/services/elevation/elevation-sampler.js';
 import {
@@ -22,34 +29,6 @@ import {
   type SourceMode,
 } from '@/services/elevation/types.js';
 import { metersToFeet } from '@/services/elevation/units.js';
-
-const MAX_POINTS = 100;
-
-/** Keeps the submitted length, normalizing and validating only the served prefix in a fresh array. */
-const PointsSchema = z.preprocess(
-  (value, ctx) => {
-    const points =
-      value !== null && typeof value === 'object' && !Array.isArray(value) ? [value] : value;
-    if (!Array.isArray(points) || points.length > 1_000) return points;
-    return points.map((point, index) => {
-      if (index >= MAX_POINTS) return point;
-      const parsed = PointSchema.safeParse(point);
-      if (parsed.success) return parsed.data;
-      for (const issue of parsed.error.issues)
-        ctx.addIssue({ ...issue, path: [index, ...issue.path] });
-      return point;
-    });
-  },
-  boundedArray(
-    z
-      .unknown()
-      .describe(
-        'A {lat, lon} point: latitude -90 to 90, longitude -180 to 180 (WGS84). The first 100 positions are validated; the unserved tail is unvalidated. latitude, longitude, lng, and long aliases are accepted.',
-      ),
-    1,
-    1_000,
-  ),
-);
 
 const PointResultSchema = z
   .object({
@@ -99,35 +78,14 @@ export const getPointsTool = tool('elevation_get_points', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   auth: ['tool:elevation_get_points:read'],
   input: z.object({
-    points: PointsSchema.describe(
-      '1–1,000 submitted positions as {lat, lon} objects in decimal degrees (WGS84), or one point object. Only the first 100 are validated and sampled; an invalid unserved tail is validated when resubmitted. Coordinate aliases latitude, longitude, lng, and long are accepted.',
-    ),
+    points: PointsSchema,
     source: SourceSchema,
   }),
   output: z.object({
     points: z
       .array(PointResultSchema)
       .describe('One entry per processed position, in input order, at most 100.'),
-    requested_points: z
-      .number()
-      .int()
-      .describe('Submitted positions, including duplicates and coverage misses.'),
-    processed_points: z
-      .number()
-      .int()
-      .describe('Positions validated and sampled in this call, at most 100.'),
-    remaining_points: z
-      .number()
-      .int()
-      .describe('Unprocessed, unvalidated positions remaining in this input.'),
-    next_offset: z
-      .number()
-      .int()
-      .nullable()
-      .describe(
-        'Zero-based index immediately after the processed prefix in this call, or null when exhausted. Continue with originalPoints.slice(next_offset), where originalPoints is the array submitted in this call; use each newly submitted array for its next slice.',
-      ),
-    points_with_data: z.number().int().describe('Number of points with status ok.'),
+    ...progressSchema,
     source_mode: z
       .enum(SOURCE_MODES)
       .describe('The source the call used (auto unless the caller chose one).'),
@@ -205,7 +163,7 @@ export const getPointsTool = tool('elevation_get_points', {
   ],
 
   async handler(input, ctx) {
-    const served = input.points.slice(0, MAX_POINTS).map((point) => PointSchema.parse(point));
+    const served = servedPoints(input.points);
     const samples = await getElevationSampler().sample(served, input.source, ctx);
     ctx.enrich({
       attribution: attributionFor(samples),
@@ -218,11 +176,7 @@ export const getPointsTool = tool('elevation_get_points', {
 
     return {
       points,
-      requested_points: input.points.length,
-      processed_points: served.length,
-      remaining_points: input.points.length - served.length,
-      next_offset: input.points.length > served.length ? served.length : null,
-      points_with_data: points.filter((point) => point.status === 'ok').length,
+      ...pointProgress(input.points.length, points),
       source_mode: input.source,
     };
   },
@@ -245,12 +199,7 @@ export const getPointsTool = tool('elevation_get_points', {
     });
     const text = [
       `**${result.points_with_data} of ${result.points.length} points have elevation data** (source: ${result.source_mode})`,
-      `Requested: ${result.requested_points}; processed: ${result.processed_points}; remaining: ${result.remaining_points}; next_offset: ${result.next_offset === null ? 'null (exhausted)' : result.next_offset}. Sampling cap: 100 positions.`,
-      ...(result.next_offset === null
-        ? []
-        : [
-            `The remaining tail is unvalidated. Continue with originalPoints.slice(${result.next_offset}) (originalPoints.slice(next_offset)), where originalPoints is the array submitted in this call. Use the newly submitted array for the next slice.`,
-          ]),
+      ...formatProgress(result),
       '',
       '| # | Lat, Lon | Status | Elevation (m / ft) | Dataset | Resolution (m) | Raster | Acquired |',
       '|--:|:--|:--|--:|:--|--:|--:|:--|',

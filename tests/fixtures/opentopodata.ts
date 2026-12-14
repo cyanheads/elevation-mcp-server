@@ -12,8 +12,7 @@ export const OTD_PATH = '/v1/srtm30m,mapzen';
 
 /** What the upstream answers for one location. `null` is a null elevation. */
 export type OtdAnswer =
-  | { dataset: string; elevation: number | null }
-  | { dataset?: undefined; elevation: null };
+  { dataset: string; elevation: number | null } | { dataset?: undefined; elevation: null };
 
 /** Parses the `locations` string a request sent into `{lat, lon}` pairs. */
 export function parseSentLocations(body: string): { lat: number; lon: number }[] {
