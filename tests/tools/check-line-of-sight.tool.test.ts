@@ -1,7 +1,6 @@
 /**
  * @fileoverview Tests for elevation_check_line_of_sight: input validation,
- * the three handler reasons on the wire (same_endpoints, sightline_too_long,
- * endpoint_no_data), the
+ * handler errors, closed distance windows, required endpoint heights, the
  * three verdicts with their limiting point and first obstruction, earth
  * models, the sea-surface rule, USGS 3DEP values below 0 m and
  * water_surface_m, first Fresnel zone clearance (frequency_mhz), the required
@@ -111,11 +110,12 @@ describe('elevation_check_line_of_sight definition', () => {
     expect(checkLineOfSightTool.auth).toEqual(['tool:elevation_check_line_of_sight:read']);
   });
 
-  it('declares the three handler reasons and the six service reasons, each recovery naming this tool', () => {
+  it('declares four handler reasons and six service reasons', () => {
     const errors = checkLineOfSightTool.errors ?? [];
     expect(errors.map((error) => [error.reason, error.code])).toEqual([
       ['same_endpoints', JsonRpcErrorCode.ValidationError],
       ['sightline_too_long', JsonRpcErrorCode.ValidationError],
+      ['invalid_window', JsonRpcErrorCode.ValidationError],
       ['endpoint_no_data', JsonRpcErrorCode.NotFound],
       ['usgs_unavailable', JsonRpcErrorCode.ServiceUnavailable],
       ['opentopodata_unavailable', JsonRpcErrorCode.ServiceUnavailable],
@@ -356,6 +356,8 @@ describe('input validation', () => {
       ['a bad source', { ...base, source: 'srtm' }, 'source'],
       ['water_surface_m -501', { ...base, water_surface_m: -501 }, 'water_surface_m'],
       ['frequency_mhz 20', { ...base, frequency_mhz: 20 }, 'frequency_mhz'],
+      ['negative start', { ...base, window_m: { start_m: -1, end_m: 2 } }, 'window_m.start_m'],
+      ['missing end', { ...base, window_m: { start_m: 0 } }, 'window_m.end_m'],
     ])('returns InvalidParams naming the field for %s', async (_name, input, path) => {
       const http = useUpstreams();
       const result = await run(input);
@@ -408,6 +410,309 @@ describe('input validation', () => {
       expect(set.limiting_point.surface_elevation_m).toBe(-50);
       expect(set.fresnel).toMatchObject({ frequency_mhz: 5_800 });
     });
+  });
+});
+
+describe('distance windows and required heights', () => {
+  const flat = { earth_model: 'flat', observer_height_m: 0, samples: 5 };
+  // Exact 100 m for strict contact and inclusive Fresnel equality.
+  const target = { lat: 0, lon: 0.000899320363724538 };
+
+  it('keeps a genuine sub-centimeter margin and accepts exact Fresnel equality', async () => {
+    useUpstreams({
+      otd: lineOtd([
+        [0, srtm(0)],
+        [50, srtm(2)],
+        [100, srtm(0)],
+      ]),
+    });
+    const input = equator(100, { ...flat, target, samples: 3, frequency_mhz: 299.792458 });
+    const result = await run({ ...input, observer_height_m: 4.000001 });
+    expect(structured(result)).toMatchObject({
+      verdict: 'clear',
+      required_heights: {
+        target_height_m: 0,
+        fresnel_observer_height_m: 10,
+        fresnel_target_height_m: 6,
+      },
+    });
+    expect(contentText(result)).toContain('observer 10 m, target 6 m');
+    for (const key of ['observer_height_m', 'target_height_m']) {
+      expect(structured(await run({ ...input, [key]: 10 })).fresnel.verdict).toBe('sufficient');
+    }
+  });
+
+  it.each([100, 1_000, 3_333])(
+    'excludes exact contact in either direction on a %d m line despite distance roundoff',
+    async (meters) => {
+      for (const reversed of [false, true]) {
+        const values = reversed ? [0, 3, 4, 0, 0] : [0, 0, 4, 3, 0];
+        useUpstreams({
+          otd: lineOtd(values.map((value, index) => [(meters * index) / 4, srtm(value)])),
+        });
+        const input = equator(meters, flat);
+        const result = await run(input);
+        const observer = reversed ? 8.01 : 12.01;
+        const targetHeight = reversed ? 12.01 : 8.01;
+        expect(structured(result).required_heights).toEqual({
+          observer_height_m: observer,
+          target_height_m: targetHeight,
+        });
+        expect(contentText(result)).toContain(`observer ${observer} m, target ${targetHeight} m`);
+        for (const [key, height] of [
+          ['observer_height_m', observer],
+          ['target_height_m', targetHeight],
+        ] as const) {
+          const contact = await run({ ...input, [key]: height - 0.01 });
+          expect(structured(contact)).toMatchObject({
+            verdict: 'blocked',
+            obstructed_samples: 1,
+            first_obstruction: { clearance_m: 0 },
+          });
+          expect(contentText(contact)).toContain('Line of sight: blocked');
+          expect(structured(await run({ ...input, [key]: height })).verdict).toBe('clear');
+        }
+      }
+    },
+  );
+
+  it.each(['', { start_m: '', end_m: '' }])(
+    'treats a blank window as unset (%j)',
+    async (window_m) => {
+      const { result } = await kilometer([10], { window_m });
+      expect(structured(result).verdict).toBe('blocked');
+      expect(structured(result)).not.toHaveProperty('window_m');
+    },
+  );
+
+  it.each([
+    [1, 'blocked'],
+    [-1, 'indeterminate'],
+  ])('limits %s m terrain with missing samples to known positions', async (elevation, verdict) => {
+    useUpstreams({
+      otd: lineOtd([
+        [0, srtm(0)],
+        [20, srtm(elevation)],
+        [100, srtm(0)],
+      ]),
+    });
+    const result = await run(
+      equator(100, { ...flat, target, window_m: { start_m: 20, end_m: 80 } }),
+    );
+    const out = structured(result);
+    expect(out).toMatchObject({
+      verdict,
+      samples_with_data: 3,
+      missing_samples: 2,
+      required_heights: {
+        observer_height_m: elevation === 1 ? 1.26 : 0,
+        target_height_m: elevation === 1 ? 5.01 : 0,
+      },
+    });
+    expect(out.notice).toContain('Required heights cover only samples with data.');
+    expect(out.notice).toContain('Terrain outside the window was not evaluated');
+    expect(out.notice).not.toContain('elevation_get_profile');
+    expect(contentText(result)).toContain(out.notice);
+  });
+
+  it('keeps the closed window inside the clamped budget and compares spacing within it', async () => {
+    const http = useUpstreams({ otd: otdByPoint(() => srtm(0)) });
+    const result = await run(
+      equator(300000, {
+        ...flat,
+        observer_height_m: 10,
+        target_height_m: 10,
+        samples: 251,
+        window_m: { start_m: 100000, end_m: 102470 },
+      }),
+    );
+    const out = structured(result);
+    expect(out).toMatchObject({
+      samples: 250,
+      sample_interval_m: 10,
+      verdict: 'clear',
+      samples_with_data: 250,
+    });
+    expect((await otdRequests(http)).flat()).toHaveLength(250);
+    expect(out.notice).toContain('Samples clamped');
+    expect(out.notice).not.toContain('a ridge');
+    expect(contentText(result)).toContain(out.notice);
+  });
+
+  it('preserves a positive radius and finite unbounded heights close to an anchor', async () => {
+    useUpstreams({ otd: otdByPoint(() => srtm(0)) });
+    const result = await run(
+      equator(100, {
+        ...flat,
+        target,
+        samples: 3,
+        frequency_mhz: 299.792458,
+        window_m: { start_m: 0, end_m: 0.000001 },
+      }),
+    );
+    const out = structured(result);
+    expect(out.fresnel.limiting_point.fresnel_radius_m).toBeGreaterThan(0);
+    expect(out.required_heights.fresnel_target_height_m).toBe(60000);
+    expect(out.required_heights.fresnel_observer_height_m).toBe(0.01);
+    expect(out.notice).toContain('fresnel_target_height_m');
+    expect(contentText(result)).toContain(out.notice);
+  });
+
+  it('samples a closed interval and two anchors, skipping an outside ridge and retaining the edge obstruction', async () => {
+    const http = useUpstreams({
+      otd: lineOtd([
+        [0, srtm(0)],
+        [10, srtm(100)],
+        [20, srtm(2)],
+        [50, srtm(0)],
+        [80, srtm(1)],
+        [100, srtm(0)],
+      ]),
+    });
+    const window_m = { start_m: 20, end_m: 80 };
+    const result = await run(
+      equator(100, { ...flat, target, window_m, frequency_mhz: 299.792458 }),
+    );
+    const out = structured(result);
+    expect(out).toMatchObject({
+      window_m,
+      verdict: 'blocked',
+      sample_interval_m: 30,
+      distance_m: 100,
+      samples: 5,
+      samples_with_data: 5,
+      obstructed_samples: 3,
+      datasets_used: { srtm30m: 5 },
+      first_obstruction: { distance_from_observer_m: 20, terrain_elevation_m: 2 },
+      fresnel: { limiting_point: { distance_from_observer_m: 20, fresnel_radius_m: 4 } },
+      required_heights: {
+        observer_height_m: 5.01,
+        target_height_m: 10.01,
+        fresnel_observer_height_m: 17,
+        fresnel_target_height_m: 22,
+      },
+    });
+    expect((await otdRequests(http)).flat()).toEqual(
+      [0, 20, 50, 80, 100].map((d) => at(0, lonAt(d))),
+    );
+    expect(out.notice).toContain('Terrain outside the window was not evaluated');
+    for (const value of leafStrings(out)) expect(contentText(result)).toContain(value);
+  });
+
+  it.each([
+    [0, 23.125, 23.125],
+    [23.125, 100, 76.875],
+  ])('shares an endpoint on [%d, %d] with three samples', async (start_m, end_m, interval) => {
+    useUpstreams({
+      otd: lineOtd([
+        [0, srtm(0)],
+        [23.125, srtm(2)],
+        [100, srtm(0)],
+      ]),
+    });
+    const result = await run(
+      equator(100, { ...flat, target, samples: 3, window_m: { start_m, end_m } }),
+    );
+    expect(structured(result)).toMatchObject({
+      samples: 3,
+      sample_interval_m: interval,
+      first_obstruction: { distance_from_observer_m: 23.125 },
+    });
+    expect(contentText(result)).toContain('23.125 m');
+  });
+
+  it.each([99.96, 100.04])('accepts the displayed end as a full link for %d m', async (meters) => {
+    useUpstreams({ otd: otdByPoint(() => srtm(0)) });
+    const window_m = { start_m: 0, end_m: 100 };
+    const full = structured(await run(equator(meters, flat)));
+    const tiled = structured(await run(equator(meters, { ...flat, window_m })));
+    expect(tiled).toEqual({ ...full, window_m });
+    expect(tiled).not.toHaveProperty('notice');
+  });
+
+  it.each([
+    [5, 5, 5],
+    [6, 5, 5],
+    [0, 101, 5],
+    [20, 80, 3],
+    [50, 50.00000000000001, 6],
+    [Number.MIN_VALUE, 50, 5],
+    [0, 99.999999999, 3],
+  ])('rejects [%d, %d] at %d before sampling', async (start_m, end_m, samples) => {
+    const http = useUpstreams();
+    const result = await run(equator(100, { samples, window_m: { start_m, end_m } }));
+    expectDeclaredError(
+      checkLineOfSightTool,
+      result,
+      'invalid_window',
+      JsonRpcErrorCode.ValidationError,
+    );
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('keeps fine spacing positive and discloses shared lookups', async () => {
+    const http = useUpstreams({ otd: otdByPoint(() => srtm(0)) });
+    const result = await run(
+      equator(100, { ...flat, samples: 4, window_m: { start_m: 50, end_m: 50.001 } }),
+    );
+    const out = structured(result);
+    expect(out.sample_interval_m).toBeCloseTo(0.001, 10);
+    expect(out.samples_with_data).toBe(4);
+    expect((await otdRequests(http)).flat()).toHaveLength(3);
+    expect(out.notice).toContain('same coordinates');
+    expect(contentText(result)).toContain(out.notice);
+  });
+
+  it('keeps every original anchor and samples a sub-meter interval at the sample cap', async () => {
+    useUpstreams({ otd: otdByPoint(() => srtm(100)) });
+    const result = await run(equator(2, { samples: 250 }));
+    const out = structured(result);
+    expect(out.sample_interval_m).toBeCloseTo(0.00803213, 7);
+    expect(out.samples_with_data).toBe(250);
+    expect(out.notice ?? '').not.toContain('outside the window');
+  });
+
+  it('warns about coarse spacing within an internal window even when all samples are used', async () => {
+    useUpstreams({ otd: otdByPoint(() => srtm(0)) });
+    const result = await run(
+      equator(300000, {
+        ...flat,
+        observer_height_m: 10,
+        target_height_m: 10,
+        samples: 250,
+        window_m: { start_m: 1000, end_m: 248000 },
+      }),
+    );
+    const out = structured(result);
+    expect(out.notice).toContain('1000 m apart within the window');
+    expect(out.notice).toContain('narrower window_m');
+    expect(contentText(result)).toContain(out.notice);
+  });
+
+  it('requires both original endpoints outside the window', async () => {
+    useUpstreams({
+      otd: lineOtd([
+        [20, srtm(2)],
+        [80, srtm(3)],
+      ]),
+    });
+    const result = await run(equator(100, { samples: 4, window_m: { start_m: 20, end_m: 80 } }));
+    expectDeclaredError(
+      checkLineOfSightTool,
+      result,
+      'endpoint_no_data',
+      JsonRpcErrorCode.NotFound,
+    );
+  });
+
+  it('reports unclipped heights beyond the input maximum and distinguishes the exact limit', async () => {
+    const { result } = await kilometer([5010], { target_height_m: 0.01 });
+    const out = structured(result);
+    expect(out.required_heights).toEqual({ observer_height_m: 10000, target_height_m: 10000.01 });
+    expect(out.notice).toContain('target_height_m');
+    expect(out.notice).not.toContain('observer_height_m');
+    expect(contentText(result)).toContain(out.notice);
+    expect(contentText(result)).toContain('10000.01 m');
   });
 });
 
@@ -569,6 +874,8 @@ describe('verdicts', () => {
     expect(out.verdict).toBe('blocked');
     expect(out).toMatchObject({ samples_with_data: 4, missing_samples: 1 });
     expect(out.notice ?? '').not.toContain('no data and no sample with data blocks');
+    expect(out.notice).toContain('1 interior sample has no data');
+    expect(out.required_heights).toEqual({ observer_height_m: 80.01, target_height_m: 80.01 });
   });
 
   it('is indeterminate when an interior sample has no data and none that has data blocks', async () => {
@@ -586,6 +893,7 @@ describe('verdicts', () => {
     expect(out.verdict).toBe('indeterminate');
     expect(out).not.toHaveProperty('min_clearance_m');
     expect(out).not.toHaveProperty('min_clearance_ft');
+    expect(out).not.toHaveProperty('required_heights');
     expect(out).not.toHaveProperty('limiting_point');
     expect(out).toMatchObject({ obstructed_samples: 0, samples_with_data: 2, missing_samples: 1 });
     expect(contentText(result)).toContain(
@@ -1538,6 +1846,7 @@ describe('notices', () => {
       true,
     );
     expect(out.notice).toContain('applies at the sampled points');
+    expect(out.notice).toContain('narrower window_m');
     expect(out.notice).not.toContain('increase samples');
     expect(contentText(result)).toContain(out.notice);
   });
@@ -1551,11 +1860,11 @@ describe('notices', () => {
   it.each([
     [
       [5, undefined, 5],
-      '1 interior sample has no data and no sample with data blocks the line, so the sightline cannot be confirmed clear; check the gap with elevation_get_profile on the same two points, or re-call elevation_check_line_of_sight with source auto to query both providers.',
+      '1 interior sample has no data and no sample with data blocks the line, so the sightline cannot be confirmed clear; check the gap with elevation_get_profile on the same two points, or re-call elevation_check_line_of_sight with source auto to query both providers. Required heights cover only samples with data.',
     ],
     [
       [undefined, undefined, 5],
-      '2 interior samples have no data and no sample with data blocks the line, so the sightline cannot be confirmed clear; check the gap with elevation_get_profile on the same two points, or re-call elevation_check_line_of_sight with source auto to query both providers.',
+      '2 interior samples have no data and no sample with data blocks the line, so the sightline cannot be confirmed clear; check the gap with elevation_get_profile on the same two points, or re-call elevation_check_line_of_sight with source auto to query both providers. Required heights cover only samples with data.',
     ],
   ])(
     'flags an indeterminate verdict, counting interior samples without data (%#)',

@@ -7,7 +7,14 @@
  */
 
 import type { Dataset, LatLon } from './types.js';
-import { EARTH_RADIUS_M, METERS_PER_DEGREE, roundTo, SPEED_OF_LIGHT_M_PER_US } from './units.js';
+import {
+  EARTH_RADIUS_M,
+  ELEVATION_CEILING_M,
+  ELEVATION_FLOOR_M,
+  METERS_PER_DEGREE,
+  roundTo,
+  SPEED_OF_LIGHT_M_PER_US,
+} from './units.js';
 
 const toRadians = (degrees: number) => (degrees * Math.PI) / 180;
 const toDegrees = (radians: number) => (radians * 180) / Math.PI;
@@ -337,6 +344,54 @@ export function effectiveEarthRadius(model: EarthModel): number | undefined {
 export const MAX_SIGHTLINE_LENGTH_M = 1_000_000;
 
 /**
+ * Reserve outside anchors from the count before spacing the remaining samples.
+ * Distances stay absolute so both window edges are ordinary clearance checks
+ * unless they coincide with the observer or target.
+ */
+export function sampleSightline(
+  observer: LatLon,
+  target: LatLon,
+  count: number,
+  window?: { start_m: number; end_m: number },
+) {
+  const path = resamplePath([observer, target], window ? 2 : count);
+  if (path.kind !== 'ok') return path;
+  if (path.total_distance_m > MAX_SIGHTLINE_LENGTH_M || !window) return { ...path, partial: false };
+  const total = path.total_distance_m;
+  const start = window.start_m;
+  const end = window.end_m === roundTo(total, 1) ? total : window.end_m;
+  const intervals = count - 1 - Number(start > 0) - Number(end < total);
+  if (start >= window.end_m || start >= end || end > total || intervals < 1) {
+    return { kind: 'invalid_window', total_distance_m: total } as const;
+  }
+
+  const interval = (end - start) / intervals;
+  const samples: PathSample[] = [{ ...observer, distance_m: 0 }];
+  let previous = 0;
+  for (let i = start === 0 ? 1 : 0; i <= intervals; i++) {
+    const d = i === intervals ? end : start + i * interval;
+    if (i === intervals && end === total) break;
+    /**
+     * At 2^46 m a double's next step exceeds a centimeter. Keep the
+     * worst terrain step below half that height, leaving room for the
+     * smaller curvature and Fresnel terms even on the longest link.
+     */
+    const weight = Math.min(d, total - d) / total;
+    if (
+      d <= previous ||
+      d >= total ||
+      (ELEVATION_CEILING_M - ELEVATION_FLOOR_M) / weight >= 2 ** 45
+    ) {
+      return { kind: 'invalid_window', total_distance_m: total } as const;
+    }
+    samples.push({ ...interpolateGreatCircle(observer, target, d / total), distance_m: d });
+    previous = d;
+  }
+  samples.push({ ...target, distance_m: total });
+  return { ...path, samples, sample_interval_m: interval, partial: start > 0 || end < total };
+}
+
+/**
  * How far the curved surface rises above the straight chord between the
  * endpoints, in meters, at `distance_m` along a line `total_m` long:
  * d·(D − d) / (2·R_eff). 0 for `flat`. The parabolic approximation holds for
@@ -400,7 +455,7 @@ export interface SightlineEndpoint extends SampleLocation {
   surface_elevation_m: number;
 }
 
-/** Line-of-sight inputs: samples from {@link resamplePath} on `[observer, target]`, with elevations. */
+/** Line-of-sight inputs: samples from {@link sampleSightline}, with elevations. */
 export interface LineOfSightInput {
   /** Great-circle distance observer → target, meters. */
   distance_m: number;
@@ -478,9 +533,15 @@ export function lineOfSight(input: LineOfSightInput): LineOfSightResult {
     if (sample.dataset === 'usgs_3dep' && sample.elevation_m < 0) usgsBelowZeroSamples++;
     if (index === 0 || index === samples.length - 1) return;
     const bulge = curvatureBulge(sample.distance_m, total, input.earth_model);
-    const sightline =
-      observer.sightline_elevation_m +
-      ((target.sightline_elevation_m - observer.sightline_elevation_m) * sample.distance_m) / total;
+    const sightline = chordHeight(
+      observer.sightline_elevation_m,
+      target.sightline_elevation_m,
+      sample.distance_m,
+      total,
+      surface + bulge,
+      index,
+      samples.length - 1,
+    );
     clearances.push({
       ...location(sample),
       clearance_m: sightline - (surface + bulge),
@@ -514,6 +575,90 @@ export function lineOfSight(input: LineOfSightInput): LineOfSightResult {
     target,
     usgs_below_zero_samples: usgsBelowZeroSamples,
     verdict,
+  };
+}
+
+/**
+ * Test contact before interpolating: the signed offsets cancel exactly
+ * at a grazing point, but interpolating the chord can turn that zero into
+ * a tiny positive clearance. Use integer weights on the uniform grid so
+ * rounding the link length cannot move a sample off its fraction.
+ * Near the target, interpolate backwards to avoid cancellation.
+ */
+function chordHeight(
+  observer: number,
+  target: number,
+  d: number,
+  total: number,
+  obstacle: number,
+  index: number,
+  intervals: number,
+) {
+  const uniform = d === index * (total / intervals);
+  const left = (observer - obstacle) * (uniform ? intervals - index : total - d);
+  const right = (target - obstacle) * (uniform ? index : d);
+  if (left === -right) return obstacle;
+  return total - d < total / 1_000
+    ? target + ((observer - target) * (total - d)) / total
+    : observer + ((target - observer) * d) / total;
+}
+
+/**
+ * Minimum height above each modeled endpoint surface, changing only that end.
+ * Solve the linear constraint at every known interior point, then re-evaluate
+ * adjacent centimeters with the same floating-point arithmetic as the verdicts.
+ */
+export function requiredHeights(
+  line: Extract<LineOfSightResult, { kind: 'evaluated' }>,
+  total: number,
+  frequencyMhz?: number,
+) {
+  if (!line.clearances.length) return;
+  const { observer, target } = line;
+  const intervals = line.clearances.length + line.missing_interior + 1;
+  const points = line.clearances.map((point) => ({
+    d: point.distance_m,
+    index: point.index,
+    obstacle: point.surface_elevation_m + point.curvature_bulge_m,
+    radius:
+      frequencyMhz === undefined ? 0 : firstFresnelRadius(point.distance_m, total, frequencyMhz),
+  }));
+  function minimum(endpoint: 'observer' | 'target', criterion: 'terrain' | 'fresnel') {
+    const raiseObserver = endpoint === 'observer';
+    const fresnel = criterion === 'fresnel';
+    const a = raiseObserver ? observer.surface_elevation_m : observer.sightline_elevation_m;
+    const b = raiseObserver ? target.sightline_elevation_m : target.surface_elevation_m;
+    let threshold = 0;
+    for (const { d, index, obstacle, radius } of points) {
+      const weight = (raiseObserver ? total - d : d) / total;
+      const margin = fresnel ? FRESNEL_CLEARANCE_FRACTION * radius : 0;
+      const chord = chordHeight(a, b, d, total, obstacle, index, intervals);
+      threshold = Math.max(threshold, (obstacle - chord + margin) / weight);
+    }
+    const passes = (cm: number) => {
+      const start = raiseObserver ? a + cm / 100 : a;
+      const end = raiseObserver ? b : b + cm / 100;
+      return points.every(({ d, index, obstacle, radius }) => {
+        const clearance = chordHeight(start, end, d, total, obstacle, index, intervals) - obstacle;
+        return fresnel ? clearance / radius >= FRESNEL_CLEARANCE_FRACTION : clearance > 0;
+      });
+    };
+    /**
+     * sampleSightline bounds the terrain term to 2^45 m. Even at the
+     * smallest allowed weight, curvature and Fresnel add under 8e7 m.
+     */
+    let cm = Math.floor(threshold * 100);
+    while (!passes(cm)) cm++;
+    while (cm > 0 && passes(cm - 1)) cm--;
+    return cm / 100;
+  }
+  return {
+    observer_height_m: minimum('observer', 'terrain'),
+    target_height_m: minimum('target', 'terrain'),
+    ...(frequencyMhz !== undefined && {
+      fresnel_observer_height_m: minimum('observer', 'fresnel'),
+      fresnel_target_height_m: minimum('target', 'fresnel'),
+    }),
   };
 }
 

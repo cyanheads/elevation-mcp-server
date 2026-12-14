@@ -33,16 +33,32 @@ import {
   fresnelClearance,
   lineOfSight,
   MAX_SIGHTLINE_LENGTH_M,
+  type PathSample,
   refractionCoefficient,
-  resamplePath,
+  requiredHeights,
   type SightlineEndpoint,
   type SightlineSample,
+  sampleSightline,
 } from '@/services/elevation/geometry.js';
 import { DATASETS, type Sample, SOURCE_MODES } from '@/services/elevation/types.js';
 import { METERS_PER_FOOT, roundTo } from '@/services/elevation/units.js';
 
 /** Clearance under which a `clear` verdict carries a margin notice, meters. */
 const THIN_MARGIN_M = 2;
+const MAX_HEIGHT_M = 10_000;
+
+const WindowSchema = z.strictObject({
+  start_m: z
+    .number()
+    .nonnegative()
+    .describe('Start distance from the observer in meters, inclusive.'),
+  end_m: z
+    .number()
+    .nonnegative()
+    .describe(
+      'End distance from the observer in meters, inclusive. Use distance_m for the target.',
+    ),
+});
 
 const sightlineNumber = <T extends z.ZodType>(schema: T, field: string) =>
   blankAsUnset(schema, { kind: 'number', tool: 'elevation_check_line_of_sight', field });
@@ -84,20 +100,20 @@ type TerrainPoint = z.infer<typeof TerrainPointSchema>;
 export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
   title: 'Check Terrain Line of Sight',
   description:
-    'Check whether terrain blocks the straight sightline between an observer and a target, each at a height above the ground, accounting for earth curvature and atmospheric refraction. Returns a verdict of clear, blocked, or indeterminate (when samples along the line have no data), the minimum clearance and the terrain point that limits it, and the first obstruction from the observer when blocked. With frequency_mhz, it also reports first Fresnel zone clearance against the 60% free-space bar. Where Mapzen reports sea-floor depth over open water, clearance is measured to the sea surface; USGS 3DEP values below 0 m (bay floor in some bays, or dry land) count as received unless water_surface_m sets a water level. Models terrain only: buildings and vegetation are not modeled beyond what the elevation source itself captures, and a ridge narrower than the reported sample spacing can be missed. To see the terrain between the points, call elevation_get_profile on the same two points.',
+    'Check whether terrain blocks a sightline with earth curvature and refraction. Returns clear, blocked or indeterminate (when missing data prevents confirmation), minimum clearance, the limiting point, first obstruction and minimum heights needed at either end with the other fixed. Use window_m to check only a stretch at finer spacing on the original line. With frequency_mhz, it also reports first Fresnel zone clearance against the 60% free-space bar. Where Mapzen reports sea-floor depth over open water, clearance is measured to the sea surface; USGS 3DEP values below 0 m (bay floor in some bays, or dry land) count as received unless water_surface_m sets a water level. Buildings and vegetation count only where the source captures them. Ridges narrower than the spacing can be missed. For terrain along the line use elevation_get_profile.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   auth: ['tool:elevation_check_line_of_sight:read'],
   input: z.object({
     observer: PointSchema.describe('Observer location as {lat, lon} in decimal degrees (WGS84).'),
     target: PointSchema.describe('Target location as {lat, lon} in decimal degrees (WGS84).'),
     observer_height_m: sightlineNumber(
-      z.number().min(0).max(10_000).default(1.7),
+      z.number().min(0).max(MAX_HEIGHT_M).default(1.7),
       'observer_height_m',
     ).describe(
       'Observer eye or antenna height above ground, meters (default 1.7, standing eye height).',
     ),
     target_height_m: sightlineNumber(
-      z.number().min(0).max(10_000).default(0),
+      z.number().min(0).max(MAX_HEIGHT_M).default(0),
       'target_height_m',
     ).describe(
       'Target height above ground, meters (default 0, the ground itself). Set it for a tower, building top, or second antenna.',
@@ -108,7 +124,23 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
         'Earth model: flat ignores curvature; geometric applies curvature without refraction; optical applies standard visible-light refraction (coefficient 0.13, default); radio applies the standard 4/3-earth radio refraction (coefficient 0.25).',
       ),
     samples: sampleCountInput(3, 'elevation_check_line_of_sight').describe(
-      'Evenly spaced terrain samples along the line, endpoints included (3–250, default 100). Spacing is reported; a ridge narrower than it can be missed.',
+      'Total samples including both original endpoints (3–250, default 100). Samples inside the window are evenly spaced.',
+    ),
+    window_m: blankAsUnset(
+      z.preprocess(
+        (value) =>
+          typeof value === 'object' &&
+          value !== null &&
+          'start_m' in value &&
+          value.start_m === '' &&
+          'end_m' in value &&
+          value.end_m === ''
+            ? undefined
+            : value,
+        WindowSchema.optional(),
+      ),
+    ).describe(
+      'Evaluate only this range on the original sightline, 0 ≤ start_m < end_m ≤ distance_m. Each endpoint outside the window costs one sample. Use at least 4 samples if both are outside.',
     ),
     water_surface_m: sightlineNumber(
       z.number().min(-500).max(9_000).optional(),
@@ -131,6 +163,30 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
         'blocked when terrain reaches the sightline at any sample; clear when every sample between the endpoints has data and lies below it; indeterminate when samples without data leave the line unconfirmed.',
       ),
     distance_m: z.number().describe('Great-circle distance from observer to target, meters.'),
+    window_m: WindowSchema.optional().describe(
+      'Requested bounds. Only interior samples in this window contribute to verdicts, obstructions, clearance and required heights.',
+    ),
+    required_heights: z
+      .object({
+        observer_height_m: z
+          .number()
+          .describe('Observer height for strictly positive terrain clearance.'),
+        target_height_m: z
+          .number()
+          .describe('Target height for strictly positive terrain clearance.'),
+        fresnel_observer_height_m: z
+          .number()
+          .optional()
+          .describe('Observer height for at least 60% first Fresnel clearance with frequency_mhz.'),
+        fresnel_target_height_m: z
+          .number()
+          .optional()
+          .describe('Target height for at least 60% first Fresnel clearance with frequency_mhz.'),
+      })
+      .optional()
+      .describe(
+        'Smallest passing heights in 0.01 m steps above each modeled surface, holding the opposite end fixed. Only known interior samples count. Absent if none have data.',
+      ),
     observer: EndpointSchema.describe(
       "The observer's end of the sightline, in decimal degrees and meters. Ground elevation is as the dataset reports it; surface is the higher of the ground and water_surface_m when set, otherwise the ground, or 0 where a Mapzen value below 0 marks open water; sightline = surface + height. resolution_m is absent for mapzen.",
     ),
@@ -192,7 +248,11 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       .describe(
         'Earth radius divided by (1 − refraction coefficient), meters. Absent for the flat model.',
       ),
-    sample_interval_m: z.number().describe('Distance between consecutive samples, meters.'),
+    sample_interval_m: z
+      .number()
+      .describe(
+        'Spacing in meters within the evaluated range, excluding gaps to outside endpoints.',
+      ),
     samples: z.number().int().describe('Samples along the line, endpoints included.'),
     samples_with_data: z.number().int().describe('Samples with an elevation, endpoints included.'),
     missing_samples: z.number().int().describe('Samples no queried dataset answered.'),
@@ -207,7 +267,7 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       .string()
       .optional()
       .describe(
-        'Guidance on clamped counts, coarse sampling, unconfirmed sightlines, thin clearance margins, a clear line short of 60% first Fresnel zone clearance, lines crossing the USGS 3DEP coverage edge, samples over open water or below water_surface_m, and USGS 3DEP values below 0 m.',
+        'Guidance on window coverage, required heights above the input limit, clamped counts, spacing, missing data, thin margins, Fresnel clearance, dataset changes, water levels and USGS 3DEP values below 0 m.',
       ),
     attribution: z
       .string()
@@ -232,6 +292,14 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       when: 'Observer and target are more than 1,000 km apart.',
       recovery:
         'Observer and target are more than 1,000 km apart, past the longest sightline this tool evaluates. Re-call elevation_check_line_of_sight with points under 1,000 km apart, or call elevation_get_profile on the same two points for the terrain along a longer route.',
+      severity: 'notice',
+    },
+    {
+      reason: 'invalid_window',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The window is reversed, empty, beyond the target, too narrow for distinct samples or too close to an endpoint for centimeter precision, or both endpoints lie outside a three-sample window.',
+      recovery:
+        'Re-call elevation_check_line_of_sight with 0 ≤ start_m < end_m ≤ distance_m and at least 4 samples for an internal window. Widen very short windows or snap bounds near an endpoint to 0 or distance_m.',
       severity: 'notice',
     },
     {
@@ -303,7 +371,7 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       'elevation_check_line_of_sight',
       ctx,
     );
-    const line = resamplePath([input.observer, input.target], count);
+    const line = sampleSightline(input.observer, input.target, count, input.window_m);
     if (line.kind === 'degenerate') {
       throw ctx.fail(
         'same_endpoints',
@@ -319,6 +387,13 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       );
     }
 
+    if (line.kind === 'invalid_window') {
+      throw ctx.fail(
+        'invalid_window',
+        `Cannot place ${count} samples including the window bounds and both endpoints on a ${roundTo(line.total_distance_m, 1)} m sightline.`,
+      );
+    }
+    const { partial } = line;
     const sampled = await getElevationSampler().sample(line.samples, input.source, ctx, 'computed');
     ctx.enrich({
       attribution: attributionFor(sampled),
@@ -332,7 +407,7 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       target_height_m: input.target_height_m,
       water_surface_m: input.water_surface_m,
       samples: sampled.map((sample, index) =>
-        toSightlineSample(sample, line.samples[index]?.distance_m ?? 0),
+        toSightlineSample(sample, (line.samples[index] as PathSample).distance_m),
       ),
     });
     if (los.kind === 'endpoint_no_data') {
@@ -349,7 +424,6 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       );
     }
 
-    const samplesWithData = sampled.filter((sample) => sample.elevation_m !== undefined).length;
     const kappa = refractionCoefficient(input.earth_model);
     const radius = effectiveEarthRadius(input.earth_model);
     const fresnel =
@@ -363,11 +437,15 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
               missing_interior: los.missing_interior,
             }),
             input.frequency_mhz,
+            partial,
           );
+    const heights = requiredHeights(los, line.total_distance_m, input.frequency_mhz);
     const { datasets_used, resolution_m_range } = summarizeProvenance(sampled);
     const result = {
       verdict: los.verdict,
       distance_m: roundTo(line.total_distance_m, 1),
+      ...(input.window_m && { window_m: input.window_m }),
+      ...(heights && { required_heights: heights }),
       observer: toEndpointResult(los.observer, input.observer_height_m),
       target: toEndpointResult(los.target, input.target_height_m),
       ...(los.limiting && {
@@ -378,23 +456,51 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
           0,
           'above',
         ),
-        limiting_point: toTerrainPoint(los.limiting),
+        limiting_point: toTerrainPoint(los.limiting, partial),
       }),
-      ...(los.first_obstruction && { first_obstruction: toTerrainPoint(los.first_obstruction) }),
+      ...(los.first_obstruction && {
+        first_obstruction: toTerrainPoint(los.first_obstruction, partial),
+      }),
       obstructed_samples: los.obstructed_samples,
       ...(fresnel && { fresnel }),
       earth_model: input.earth_model,
       ...(kappa !== undefined && { refraction_coefficient: kappa }),
       ...(radius !== undefined && { effective_earth_radius_m: roundTo(radius, 1) }),
-      sample_interval_m: roundTo(line.sample_interval_m, 1),
+      sample_interval_m:
+        partial || line.sample_interval_m < 0.1
+          ? Number(line.sample_interval_m.toPrecision(12))
+          : roundTo(line.sample_interval_m, 1),
       samples: sampled.length,
-      samples_with_data: samplesWithData,
-      missing_samples: sampled.length - samplesWithData,
+      samples_with_data: sampled.length - los.missing_interior,
+      missing_samples: los.missing_interior,
       datasets_used,
       source_mode: input.source,
     };
 
     const fragments: string[] = clampNotice ? [clampNotice] : [];
+    if (partial)
+      fragments.push(
+        'Terrain outside the window was not evaluated. Verdicts and required heights apply only within the window.',
+      );
+    if (
+      partial &&
+      sampled.some(
+        (sample, i) => sample.lat === sampled[i - 1]?.lat && sample.lon === sampled[i - 1]?.lon,
+      )
+    ) {
+      fragments.push(
+        'Some samples round to the same coordinates at six decimal places and share an elevation lookup.',
+      );
+    }
+    if (heights) {
+      const over = Object.entries(heights)
+        .filter(([, height]) => height > MAX_HEIGHT_M)
+        .map(([field]) => field);
+      if (over.length)
+        fragments.push(
+          `Required heights above the ${MAX_HEIGHT_M} m input limit: ${over.join(', ')}.`,
+        );
+    }
     const spacing = result.sample_interval_m;
     const finestResolution = resolution_m_range?.min_m;
     if (
@@ -403,11 +509,16 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       spacing > 30 &&
       spacing > 20 * finestResolution
     ) {
-      const risk = `Samples are ${spacing} m apart against a ${finestResolution} m source; a ridge can fall between samples.`;
+      const risk = `Samples are ${spacing} m apart${partial ? ' within the window' : ''} against a ${finestResolution} m source; a ridge can fall between samples.`;
       fragments.push(
         count < MAX_SAMPLES
           ? `${risk} To check more densely, increase samples up to ${MAX_SAMPLES}.`
-          : `${risk} At the ${MAX_SAMPLES}-sample cap, the terrain verdict applies at the sampled points.`,
+          : `${risk} At the ${MAX_SAMPLES}-sample cap, the terrain verdict applies at the sampled points. Use a narrower window_m for finer spacing.`,
+      );
+    }
+    if (los.verdict === 'blocked' && los.missing_interior > 0) {
+      fragments.push(
+        `${countOf(los.missing_interior, 'interior sample')} ${agree(los.missing_interior, 'has', 'have')} no data.`,
       );
     }
     if (los.verdict === 'indeterminate') {
@@ -415,13 +526,18 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
         input.source === 'auto'
           ? ''
           : ', or re-call elevation_check_line_of_sight with source auto to query both providers';
+      const gap = partial
+        ? 'check coverage within the window with elevation_get_points'
+        : 'check the gap with elevation_get_profile on the same two points';
       fragments.push(
-        `${countOf(los.missing_interior, 'interior sample')} ${agree(los.missing_interior, 'has', 'have')} no data and no sample with data blocks the line, so the sightline cannot be confirmed clear; check the gap with elevation_get_profile on the same two points${reroute}.`,
+        `${countOf(los.missing_interior, 'interior sample')} ${agree(los.missing_interior, 'has', 'have')} no data and no sample with data blocks the line, so the sightline cannot be confirmed clear; ${gap}${reroute}.`,
       );
     }
+    if (heights && los.missing_interior)
+      fragments.push('Required heights cover only samples with data.');
     if (los.verdict === 'clear' && los.limiting && los.limiting.clearance_m < THIN_MARGIN_M) {
       fragments.push(
-        `Minimum clearance is under ${THIN_MARGIN_M} m at ${roundTo(los.limiting.distance_m, 1)} m from the observer; DEM vertical error, vegetation, and structures can close a margin that small.`,
+        `Minimum clearance is under ${THIN_MARGIN_M} m at ${result.limiting_point?.distance_from_observer_m} m from the observer; DEM vertical error, vegetation, and structures can close a margin that small.`,
       );
     }
     if (los.verdict === 'clear' && fresnel?.verdict === 'insufficient' && fresnel.limiting_point) {
@@ -462,7 +578,7 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       `- **${label}:** ${point.lat}, ${point.lon} at ${point.distance_from_observer_m} m from the observer; terrain ${point.terrain_elevation_m} m, surface ${point.surface_elevation_m} m, curvature bulge ${point.curvature_bulge_m} m, sightline ${point.sightline_elevation_m} m, clearance ${point.clearance_m} m${extra} (${point.dataset}, resolution ${point.resolution_m === undefined ? 'varies' : `${point.resolution_m} m`})`;
 
     const lines = [
-      `## Line of sight: ${result.verdict}`,
+      `## Line of sight: ${result.verdict}${result.window_m ? ` (window ${result.window_m.start_m} to ${result.window_m.end_m} m from the observer)` : ''}`,
       '',
       describeEndpoint('Observer', result.observer),
       describeEndpoint('Target', result.target),
@@ -476,6 +592,16 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       lines.push(describePoint('First obstruction', result.first_obstruction));
     }
     lines.push(`- **Obstructed samples:** ${result.obstructed_samples}`);
+    const heights = result.required_heights;
+    if (heights) {
+      lines.push(
+        `- **Required heights** above each surface at samples with data, holding the other end fixed: observer ${heights.observer_height_m} m, target ${heights.target_height_m} m.`,
+      );
+      if (heights.fresnel_observer_height_m !== undefined)
+        lines.push(
+          `- **Required for 60% Fresnel clearance:** observer ${heights.fresnel_observer_height_m} m, target ${heights.fresnel_target_height_m} m.`,
+        );
+    }
     const { fresnel } = result;
     if (fresnel) {
       lines.push(
@@ -501,7 +627,7 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
           ? ' (no curvature)'
           : ` (refraction coefficient ${result.refraction_coefficient}, effective earth radius ${result.effective_earth_radius_m ?? 'n/a'} m)`
       }`,
-      `- **Sampling:** ${result.samples} samples, ${result.sample_interval_m} m apart; ${result.samples_with_data} with data, ${result.missing_samples} missing`,
+      `- **Sampling:** ${result.samples} samples, ${result.sample_interval_m} m apart${result.window_m ? ' within the window' : ''}; ${result.samples_with_data} with data, ${result.missing_samples} missing`,
       `- **Datasets:** ${formatDatasetsUsed(result.datasets_used)} (source: ${result.source_mode})`,
     );
     return [{ type: 'text', text: lines.join('\n') }];
@@ -556,7 +682,7 @@ function roundKeepingSide(
 }
 
 /** The output's `fresnel` object: ratio and radius to 2 decimals, the verdict from unrounded ratios. */
-function toFresnelResult(fresnel: FresnelClearance, frequency_mhz: number) {
+function toFresnelResult(fresnel: FresnelClearance, frequency_mhz: number, partial: boolean) {
   return {
     frequency_mhz,
     verdict: fresnel.verdict,
@@ -568,18 +694,19 @@ function toFresnelResult(fresnel: FresnelClearance, frequency_mhz: number) {
         'below',
       ),
       limiting_point: {
-        ...toTerrainPoint(fresnel.limiting),
-        fresnel_radius_m: roundTo(fresnel.limiting.fresnel_radius_m, 2),
+        ...toTerrainPoint(fresnel.limiting, partial),
+        fresnel_radius_m:
+          roundTo(fresnel.limiting.fresnel_radius_m, 2) || fresnel.limiting.fresnel_radius_m,
       },
     }),
   };
 }
 
-function toTerrainPoint(point: ClearancePoint): TerrainPoint {
+function toTerrainPoint(point: ClearancePoint, partial: boolean): TerrainPoint {
   return {
     lat: point.lat,
     lon: point.lon,
-    distance_from_observer_m: roundTo(point.distance_m, 1),
+    distance_from_observer_m: partial ? point.distance_m : roundTo(point.distance_m, 1),
     terrain_elevation_m: point.terrain_elevation_m,
     surface_elevation_m: point.surface_elevation_m,
     curvature_bulge_m: roundTo(point.curvature_bulge_m, 2),

@@ -24,8 +24,10 @@ import {
   profileStats,
   REFRACTION_COEFFICIENTS,
   refractionCoefficient,
+  requiredHeights,
   resamplePath,
   type SightlineSample,
+  sampleSightline,
   surfaceElevation,
 } from '@/services/elevation/geometry.js';
 import type { LatLon } from '@/services/elevation/types.js';
@@ -676,6 +678,46 @@ describe('lineOfSight', () => {
       samples: [sample(0, 10), sample(500, midpoint), sample(1_000, 10)],
     });
 
+  it('measures irregular interior positions on the full radio link, including the first and last', () => {
+    const result = lineOfSight({
+      distance_m: 100,
+      earth_model: 'radio',
+      observer_height_m: 0,
+      target_height_m: 100,
+      samples: [sample(0, 0), sample(20, 20), sample(80, 80), sample(100, 0)],
+    });
+    if (result.kind !== 'evaluated') throw new Error('expected an evaluated result');
+    expect(result.obstructed_samples).toBe(2);
+    expect(result.clearances.map((point) => point.sightline_elevation_m)).toEqual([20, 80]);
+    expect(result.first_obstruction?.curvature_bulge_m).toBeCloseTo(0.00009418, 8);
+    expect(
+      fresnelClearance({ ...result, distance_m: 100, frequency_mhz: 299.792458 }),
+    ).toMatchObject({
+      verdict: 'insufficient',
+      limiting: { distance_m: 20, fresnel_radius_m: 4 },
+    });
+  });
+
+  it('distinguishes contact at four fifths of a sloping line from a small positive margin', () => {
+    // At 80 m the 3 m observer contributes one fifth of its height, exactly 0.6 m.
+    const result = lineOfSight({
+      distance_m: 100,
+      earth_model: 'flat',
+      observer_height_m: 3,
+      target_height_m: 0,
+      samples: [sample(0, 0), sample(80, 0.6), sample(100, 0)],
+    });
+    expect(result).toMatchObject({ verdict: 'blocked', first_obstruction: { clearance_m: 0 } });
+    const clear = lineOfSight({
+      distance_m: 100,
+      earth_model: 'flat',
+      observer_height_m: 3,
+      target_height_m: 0,
+      samples: [sample(0, 0), sample(80, 0.599999999999), sample(100, 0)],
+    });
+    expect(clear).toMatchObject({ verdict: 'clear' });
+  });
+
   describe('verdicts', () => {
     it('is clear with 5 m of clearance over a 5 m midpoint', () => {
       const result = flatKilometer(5);
@@ -737,6 +779,92 @@ describe('lineOfSight', () => {
       expect(result.verdict).toBe('indeterminate');
       expect(result.limiting?.index).toBe(1);
     });
+  });
+
+  describe('required heights above the modeled surfaces', () => {
+    const evaluate = (
+      elevations: (number | undefined)[],
+      observer = 0,
+      target = 0,
+      water_surface_m?: number,
+    ) => {
+      const los = lineOfSight({
+        samples: elevations.map((value, index) =>
+          sample((index * 100) / (elevations.length - 1), value),
+        ),
+        distance_m: 100,
+        earth_model: 'flat',
+        observer_height_m: observer,
+        target_height_m: target,
+        water_surface_m,
+      });
+      if (los.kind !== 'evaluated') throw new Error('missing endpoint');
+      return los;
+    };
+
+    it('solves both ends independently, even when the deepest obstruction limits only one', () => {
+      const terrain = [0, 0, 4, 3, 0];
+      expect(requiredHeights(evaluate(terrain), 100)).toEqual({
+        observer_height_m: 12.01,
+        target_height_m: 8.01,
+      });
+      expect(evaluate(terrain, 12).verdict).toBe('blocked');
+      expect(evaluate(terrain, 12.01).verdict).toBe('clear');
+      expect(evaluate(terrain, 0, 8).verdict).toBe('blocked');
+      expect(evaluate(terrain, 0, 8.01).verdict).toBe('clear');
+    });
+
+    it('accepts exact Fresnel equality, rejects contact and keeps unrounded sub-centimeter margins', () => {
+      expect(requiredHeights(evaluate([0, 2, 0]), 100, 299.792458)).toEqual({
+        observer_height_m: 4.01,
+        target_height_m: 4.01,
+        fresnel_observer_height_m: 10,
+        fresnel_target_height_m: 10,
+      });
+      expect(requiredHeights(evaluate([0, 2, 0], 3.999, 4.001), 100, 299.792458)).toEqual({
+        observer_height_m: 0,
+        target_height_m: 0.01,
+        fresnel_observer_height_m: 6,
+        fresnel_target_height_m: 6.01,
+      });
+    });
+
+    it('ignores gaps and applies the water level at both ends', () => {
+      expect(requiredHeights(evaluate([-10, undefined, 1, undefined, -5], 2, 0, 0), 100)).toEqual({
+        observer_height_m: 2.01,
+        target_height_m: 0.01,
+      });
+      expect(requiredHeights(evaluate([0, undefined, 0]), 100)).toBeUndefined();
+    });
+
+    it.each([true, false])(
+      'returns finite centimeter heights for extreme terrain beside an anchor (observer first: %s)',
+      (nearObserver) => {
+        const link = sampleSightline(
+          { lat: 0, lon: 0 },
+          { lat: 0, lon: 0.000899320363724538 },
+          3,
+          nearObserver ? { start_m: 0, end_m: 0.00000006 } : { start_m: 99.99999994, end_m: 100 },
+        );
+        if (link.kind !== 'ok') throw new Error('expected representable distances');
+        const line = lineOfSight({
+          distance_m: link.total_distance_m,
+          earth_model: 'geometric',
+          observer_height_m: 0,
+          target_height_m: 0,
+          samples: link.samples.map(({ distance_m }, i) =>
+            sample(distance_m, i === 1 ? 9000 : -12000),
+          ),
+        });
+        if (line.kind !== 'evaluated') throw new Error('expected elevations');
+        const heights = requiredHeights(line, link.total_distance_m, 30);
+        const far = nearObserver
+          ? heights?.fresnel_target_height_m
+          : heights?.fresnel_observer_height_m;
+        expect(far).toBeGreaterThan(34_999_000_000_000);
+        expect(far).toBeLessThan(35_001_000_000_000);
+      },
+    );
   });
 
   describe('endpoints without data', () => {

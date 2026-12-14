@@ -24,6 +24,7 @@ describe('buildServerInstructions', () => {
   it.each([
     'https://api.opentopodata.org/',
     'https://API.OpenTopoData.org',
+    'https://api.opentopodata.org./',
     'http://api.opentopodata.org:8443/v1',
   ])('treats %s as the public host', (url) => {
     expect(onPublicHost(url)).toContain(PUBLIC_SENTENCE);
@@ -72,6 +73,21 @@ describe('buildServerInstructions', () => {
     expect(text).toContain('UTC raster catalog dates (YYYY-MM-DD)');
     expect(text).toContain('Computed calls batch 3DEP samples and report spacing.');
     expect(text).toContain('Profile and sightline serve at most 250 samples.');
+    expect(text).toContain('window_m');
+    expect(text).toContain('required_heights');
+    expect(text).not.toContain('elevation_get_bathymetry');
+  });
+
+  it('identifies private bathymetry only when configured', () => {
+    const text = buildServerInstructions({
+      openTopoDataBaseUrl: 'http://localhost:5000',
+      bathymetryDataset: 'chart',
+    });
+    expect(text.length).toBeLessThan(MAX_INSTRUCTIONS_LENGTH);
+    expect(text).toContain('elevation_get_bathymetry');
+    expect(text).toContain('unknown units, sign convention and vertical reference');
+    expect(text).not.toContain(PUBLIC_SENTENCE);
+    expect(onPublicHost('https://api.opentopodata.org')).not.toContain('elevation_get_bathymetry');
   });
 
   it('names 3DEP bay bathymetry and 3DEP dry land below sea level beside the Mapzen sea floor', () => {
