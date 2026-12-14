@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-14
+
+Sample a private bathymetry survey and estimate the mast height needed to clear a sightline or a selected stretch.
+
 ## [0.3.1](changelog/0.3.x/0.3.1.md) — 2026-11-11
 
 Batch 3DEP sampling for profiles, grids, and sightlines, correct spot elevation acquisition dates, and disclose sample-count and sightline spacing limits.

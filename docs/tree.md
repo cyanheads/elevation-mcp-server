@@ -1,6 +1,6 @@
 # elevation-mcp-server - Directory Structure
 
-Generated on: 2026-12-14 23:01:34
+Generated on: 2026-12-14 23:25:42
 
 ```text
 elevation-mcp-server/
@@ -27,6 +27,7 @@ elevation-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
+│   ├── 0.4.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
