@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-25
+
+Private bathymetry surveys can now run alongside public Open Topo Data terrain.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-14
 
 Sample a private bathymetry survey and estimate the mast height needed to clear a sightline or a selected stretch.
