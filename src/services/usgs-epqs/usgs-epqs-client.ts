@@ -84,13 +84,10 @@ export class UsgsEpqsClient {
     try {
       return await withRetry(
         (attempt) =>
-          this.#pacer.run(
-            (runSignal) => this.#attempt(point, runSignal, attempt.remainingMs, ctx),
-            {
-              signal: attempt.signal,
-              maxWaitMs: attempt.remainingMs,
-            },
-          ),
+          this.#pacer.run((runSignal) => this.#attempt(point, runSignal, ctx), {
+            signal: attempt.signal,
+            maxWaitMs: attempt.remainingMs,
+          }),
         {
           operation: 'UsgsEpqsClient.lookup',
           context: ctx,
@@ -115,12 +112,7 @@ export class UsgsEpqsClient {
     this.#pacer.dispose();
   }
 
-  #attempt(
-    point: LatLon,
-    signal: AbortSignal,
-    remainingMs: number,
-    ctx: Context,
-  ): Promise<ProviderLookup> {
+  #attempt(point: LatLon, signal: AbortSignal, ctx: Context): Promise<ProviderLookup> {
     const url = new URL(EPQS_URL);
     url.search = new URLSearchParams({
       x: point.lon.toFixed(6),
@@ -149,7 +141,8 @@ export class UsgsEpqsClient {
         const body = await readBoundedText(response, MAX_BODY_BYTES);
         return classifyEpqsBody(body, point, ctx);
       },
-      { service: SERVICE, signal, timeoutMs: Math.min(ATTEMPT_TIMEOUT_MS, remainingMs) },
+      // Only withRetry owns the total deadline. A second deadline can fire first and report an outage.
+      { service: SERVICE, signal, timeoutMs: ATTEMPT_TIMEOUT_MS },
     );
   }
 }

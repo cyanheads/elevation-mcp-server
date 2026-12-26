@@ -544,7 +544,7 @@ describe('UsgsEpqsClient retry ladder', () => {
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(30_000);
   });
 
-  it('shortens the attempt timer to the remaining budget and passes the retry deadline through unchanged', async () => {
+  it('passes the retry deadline through when the first attempt consumes the budget', async () => {
     const { client } = setup(hangUntilAborted);
     const error = await rejectionWithFakeTimers(
       client.lookup(POINT, providerOptions({ budgetMs: 3_000 })),
@@ -552,6 +552,30 @@ describe('UsgsEpqsClient retry ladder', () => {
 
     expect((error as McpError).code).toBe(JsonRpcErrorCode.Timeout);
     expect(mcpData(error)).toMatchObject({ reason: 'retry_deadline_exceeded', deadlineMs: 3_000 });
+  });
+
+  it.each([0, 1])('expires the final EPQS attempt with %i ms of clock skew', async (skewMs) => {
+    const { client, http } = setup(
+      sequence(
+        () => {
+          // Wall time can advance ahead of the timer armed at the start of the lookup.
+          vi.setSystemTime(Date.now() + skewMs);
+          return epqsResponse('', 503);
+        },
+        () => epqsResponse('', 503),
+        hangUntilAborted,
+      ),
+    );
+    const error = await rejectionWithFakeTimers(
+      client.lookup(POINT, providerOptions({ budgetMs: 3_000 })),
+    );
+
+    expect(http.calls).toHaveLength(3);
+    expect(mcpData(error)).toMatchObject({
+      reason: 'retry_deadline_exceeded',
+      deadlineMs: 3_000,
+      retryAttempts: 3,
+    });
   });
 
   it('passes a backoff that would outlast the budget through as the retry deadline', async () => {

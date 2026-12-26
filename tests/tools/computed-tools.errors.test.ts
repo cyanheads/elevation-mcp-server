@@ -1,6 +1,6 @@
 /**
- * @fileoverview The six service failure reasons on the wire for the three
- * computed tools (profile, grid, line of sight): non-2xx, malformed body,
+ * @fileoverview Service failures on the wire for computed tools and the
+ * EPQS deadline shared with spot heights: non-2xx, malformed body,
  * timeout, rate limit, daily limit, config rejection, provoked 400, and
  * cancellation, each with the declared envelope and no upstream text leaking.
  * @module tests/tools/computed-tools.errors.test
@@ -11,6 +11,7 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { checkLineOfSightTool } from '@/mcp-server/tools/definitions/check-line-of-sight.tool.js';
 import { getGridTool } from '@/mcp-server/tools/definitions/get-grid.tool.js';
+import { getPointsTool } from '@/mcp-server/tools/definitions/get-points.tool.js';
 import { getProfileTool } from '@/mcp-server/tools/definitions/get-profile.tool.js';
 import {
   disposeElevationServices,
@@ -89,6 +90,48 @@ afterEach(() => {
   disposeElevationServices();
   vi.useRealTimers();
 });
+
+it.each([
+  {
+    tool: getPointsTool,
+    input: { points: Array.from({ length: 49 }, (_, i) => ({ lat: 47 + i / 1_000, lon: -122 })) },
+  },
+  ...SPECS.map(({ tool, input }) => ({
+    tool,
+    input: { ...input('auto'), ...(tool === getGridTool ? { rows: 7, cols: 7 } : { samples: 49 }) },
+  })),
+])(
+  '$tool.name reports a deadline when EPQS runs out of time after earlier hits',
+  async ({ tool, input }) => {
+    vi.useFakeTimers();
+    let requests = 0;
+    const http = useUpstreams({
+      imageSamples: () => Response.json({ samples: [] }),
+      epqs: async (request) => {
+        // Eight groups of six occupy 42 s of the default 45 s budget.
+        if (++requests <= 48) {
+          await new Promise((resolve) => setTimeout(resolve, 5_250));
+          return epqsResponse('{"value":"52"}');
+        }
+        if (requests === 49) vi.setSystemTime(Date.now() + 1);
+        if (requests <= 50) return epqsResponse('', 503);
+        return hangUntilAborted(request);
+      },
+    });
+    const outcome = await settleWithFakeTimers(runTool(tool, input));
+    if (outcome.status === 'rejected') throw outcome.reason;
+    expect(epqsRequestCount(http)).toBe(51);
+    const error = expectDeclaredError(
+      tool,
+      outcome.value,
+      'sampling_deadline_exceeded',
+      JsonRpcErrorCode.Timeout,
+    );
+    expect(error.data).toMatchObject({ budgetMs: 45_000, provider: 'usgs_3dep' });
+    expect(error.data?.recovery.hint).toContain('with fewer');
+    expect(await otdRequests(http)).toHaveLength(0);
+  },
+);
 
 describe.each(SPECS)('$label service failures on the wire', ({ tool, input }) => {
   const run = (source: string, context?: Parameters<typeof runTool>[2]) =>
