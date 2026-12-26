@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/elevation-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/elevation-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/elevation-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/elevation-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/elevation-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/elevation-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -61,7 +61,9 @@ Every successful result includes `vertical_reference` on both response surfaces.
 
 Only available when the operator [configures a self-hosted dataset](#configuration). Submit `points` as for `elevation_get_points`, with the same 100-point limit per call and `next_offset` continuation. The server always queries the configured dataset. It never substitutes terrain data.
 
-`requested_dataset` names the configured raster or group. Each hit gives its actual `dataset` and signed `value` in native raster units. A null result becomes `no_data`. Check the survey metadata for the units, sign convention and vertical reference before interpreting a reading. The value alone cannot establish water depth, navigational clearance or compliance with a depth threshold.
+`requested_dataset` names the configured raster or group. Each hit gives its actual `dataset` and signed `value` in native raster units. A null result becomes `no_data`.
+
+[Open Topo Data](https://www.opentopodata.org/api/) uses bilinear interpolation and rounds results for integer rasters. Blending neighboring cells can mask a shallow spot. A sample can differ from the nearest cell and cannot establish minimum depth. Check the survey metadata for the units, sign convention and vertical reference before interpreting a reading. The value alone cannot establish water depth, navigational clearance or compliance with a depth threshold.
 
 ---
 
@@ -101,7 +103,7 @@ Only available when the operator [configures a self-hosted dataset](#configurati
 | `opentopodata_unavailable` | `ServiceUnavailable` | Open Topo Data did not answer, rejected the request, or sent an unusable response; `data.retryable` as above |
 | `opentopodata_rate_limited` | `RateLimited` | Open Topo Data kept answering HTTP 429, or asked for a wait over 8 s; `data.retryAfter` in seconds when it sent one of at most a day |
 | `opentopodata_daily_limit` | `RateLimited` | Public instance only: this server already sent 1,000 requests in the trailing 24 hours, so none was sent; `data.retryAfter` is the seconds until a slot frees |
-| `opentopodata_config_rejected` | `ConfigurationError` | The instance at `OPENTOPODATA_BASE_URL` answered 401, 403, or 404, redirected (self-hosted only; never followed), lacks a required dataset, caps locations below 100, or answered from a dataset this server didn't request; the operator must fix it |
+| `opentopodata_config_rejected` | `ConfigurationError` | The terrain or survey instance answered 401, 403, or 404, redirected (self-hosted only; never followed), lacks a required dataset, caps locations below 100, or answered from a dataset this server didn't request; the operator must fix it |
 | `sampling_deadline_exceeded` | `Timeout` | The 45 s sampling budget ran out, or outstanding EPQS lookups left no time for this call's point requests. `data.provider` names the provider. On an EPQS queue refusal, `data.retryAfter` gives the seconds until existing lookups drain |
 
 A coverage miss leaves that point without data. A required elevation lookup that fails stops the call. An unavailable acquisition date leaves the elevation intact.
@@ -157,7 +159,8 @@ See [Running the server](#running-the-server) for source and Docker setup.
 
 | Variable | Description | Default |
 |:---|:---|:---|
-| `OPENTOPODATA_BASE_URL` | Base URL of the Open Topo Data instance (`http` or `https`). Blank selects the public instance. | `https://api.opentopodata.org` |
+| `OPENTOPODATA_BASE_URL` | Terrain base URL. Blank selects the public instance. | `https://api.opentopodata.org` |
+| `OPENTOPODATA_BATHYMETRY_BASE_URL` | Self-hosted Open Topo Data URL for survey samples and dataset checks. Blank inherits the terrain URL. | `OPENTOPODATA_BASE_URL` |
 | `OPENTOPODATA_BATHYMETRY_DATASET` | One installed dataset name on the self-hosted instance. Enables `elevation_get_bathymetry`. | unset (off) |
 | `ELEVATION_REPAIR_OPTIONAL_SCALARS` | Accept unambiguous numeric and boolean strings for optional tool fields when the repaired value passes validation. | `true` |
 | `ELEVATION_CLAMP_LIMITS` | Serve profile and sightline `samples` requests of 251–1,000 at 250 with a notice. Set to `false` to reject counts above 250. | `true` |
@@ -170,16 +173,18 @@ See [Running the server](#running-the-server) for source and Docker setup.
 | `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
 | `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
-The client sends up to four concurrent requests to self-hosted instances without rate windows. Allow at least 100 locations per request. Terrain calls to Open Topo Data require `srtm30m` and `mapzen`. Bathymetry calls work with just the named dataset.
+Both URLs accept HTTP or HTTPS and optional path prefixes. A query or fragment prevents startup. Each self-hosted instance allows four concurrent requests without rate windows. Terrain and survey calls to the same base URL share that limit. Allow at least 100 locations per request. Terrain calls to Open Topo Data require `srtm30m` and `mapzen`. Bathymetry calls work with just the named dataset.
 
-For example, if the self-hosted instance lists `bay_survey` at `/datasets`, set both variables before starting the MCP server.
+To keep terrain on the public instance and use a local survey listed at `/datasets`, set these variables before startup.
 
 ```dotenv
-OPENTOPODATA_BASE_URL=http://127.0.0.1:5000
+OPENTOPODATA_BATHYMETRY_BASE_URL=http://127.0.0.1:5000
 OPENTOPODATA_BATHYMETRY_DATASET=bay_survey
 ```
 
-Use the exact [Open Topo Data dataset name](https://www.opentopodata.org/server/). Configure missing raster cells as NODATA so the API returns null. For a group, the instance must list the answering child in `/datasets`. Setting a dataset with the public instance or with a URL containing a query or fragment prevents startup.
+If the same private instance serves terrain and survey data, set `OPENTOPODATA_BASE_URL` and the dataset name. Leave `OPENTOPODATA_BATHYMETRY_BASE_URL` blank. The public instance cannot serve private surveys.
+
+Use the exact [Open Topo Data dataset name](https://www.opentopodata.org/server/). Configure missing raster cells as NODATA so the API returns null. For a group, the instance must list the answering child in `/datasets`.
 
 See [`.env.example`](./.env.example) for every server setting and the common framework overrides.
 
@@ -192,7 +197,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 ## Known limitations
 
 - **Open Topo Data's public limits.** The public instance allows 100 locations per request, 1 request per second, and 1,000 requests per day per IP address. Each server process paces itself under them, but its count is process-local and resets on restart. Several processes on one machine (a stdio server per client session), or other clients on the same address, also draw on the upstream's count, so the upstream can refuse first (`opentopodata_rate_limited`).
-- **Shared deployments.** A deployment serving many users sends all their requests from one address, so on the public instance they share one 1,000-a-day allowance: about 1,000 point lookups, or 333 full 250-sample calls, and as few as 111 when retries spend requests too. Once it is spent, every call that needs Open Topo Data fails with `opentopodata_daily_limit` for up to 24 hours, including an `auto` call with a single 3DEP miss, so global answers on such a deployment are best-effort; pointing `OPENTOPODATA_BASE_URL` at its own instance (loaded with `srtm30m` and `mapzen`) removes the cap. The server has no caller identity to ration by, so one caller's heavy calls slow USGS 3DEP and can spend the public day for everyone.
+- **Shared deployments.** A deployment serving many users sends all their requests from one address, so on the public instance they share one 1,000-a-day allowance: about 1,000 point lookups, or 333 full 250-sample calls, and as few as 111 when retries spend requests too. Once it is spent, every terrain call that needs public Open Topo Data fails with `opentopodata_daily_limit` for up to 24 hours, including an `auto` call with a single 3DEP miss, so global answers on such a deployment are best-effort; pointing `OPENTOPODATA_BASE_URL` at its own instance (loaded with `srtm30m` and `mapzen`) removes the cap. The server has no caller identity to ration by, so one caller's heavy calls slow USGS 3DEP and can spend the public day for everyone.
 - **Global resolution.** SRTM is a 30 m radar surface model. Mapzen's 1 arc-second grid is interpolated in places from coarser sources (GMTED2010 at 7.5 arc-seconds over parts of the high latitudes, ETOPO1 at about 1.8 km over the open ocean). Outside 3DEP coverage, profile ascent is underestimated and line of sight misses terrain narrower than the source's true resolution.
 - **Whole-meter values.** The public Open Topo Data terrain datasets are integer rasters. The upstream rounds the interpolated result to the nearest meter, so ascent and descent over gentle terrain include 1 m quantization steps.
 - **Water.** SRTM reports water inside a land tile as 0 m. Beyond SRTM's tiles, Mapzen reports sea-floor depth, and points, profiles, and grids include it. 3DEP values over water depend on the raster: a hydro-flattened surface, sea level, or bathymetry. Line of sight measures clearance to 0 m over Mapzen values below 0, but uses 3DEP values below 0 m as received, since nothing in a USGS answer tells bay floor from dry land below sea level; its notice flags them, and `water_surface_m` measures a line over water to the water instead.

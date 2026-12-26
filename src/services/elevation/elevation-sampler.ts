@@ -89,7 +89,7 @@ export function insideCoverageEnvelope({ lat, lon }: LatLon): boolean {
 
 /** Constructor options; every seam is injectable for tests. */
 export interface ElevationSamplerOptions {
-  bathymetryDataset?: string | undefined;
+  bathymetry?: { client: OpenTopoDataClient; dataset: string } | undefined;
   /** Per-call budget in ms; defaults to {@link SAMPLING_BUDGET_MS}. */
   budgetMs?: number;
   epqs: UsgsEpqsClient;
@@ -119,7 +119,7 @@ export interface ElevationSamplerOptions {
  * - the abort reason, unchanged, when `ctx.signal` was aborted.
  */
 export class ElevationSampler {
-  readonly #bathymetryDataset: string | undefined;
+  readonly #bathymetry: ElevationSamplerOptions['bathymetry'];
   readonly #budgetMs: number;
   readonly #epqs: UsgsEpqsClient;
   readonly #imageServer: UsgsImageServer;
@@ -129,7 +129,7 @@ export class ElevationSampler {
   readonly #openTopoData: OpenTopoDataClient;
 
   constructor(options: ElevationSamplerOptions) {
-    this.#bathymetryDataset = options.bathymetryDataset;
+    this.#bathymetry = options.bathymetry;
     this.#epqs = options.epqs;
     this.#imageServer = options.imageServer;
     this.#openTopoData = options.openTopoData;
@@ -144,13 +144,13 @@ export class ElevationSampler {
 
   /** One point page fits one POST. A composite's source check shares the remaining budget. */
   async sampleBathymetry(points: readonly LatLon[], ctx: Context) {
-    const name = this.#bathymetryDataset;
-    if (!name) throw new Error('Bathymetry sampling is disabled.');
+    if (!this.#bathymetry) throw new Error('Bathymetry sampling is disabled.');
+    const { client, dataset: name } = this.#bathymetry;
     const startedAt = this.#now();
     const { entries, byInput } = dedupe<RasterReading>(points);
     const { signal } = ctx;
     try {
-      const readings = await this.#openTopoData.lookupBathymetry(
+      const readings = await client.lookupBathymetry(
         entries.map((entry) => entry.point),
         name,
         () => {
@@ -451,6 +451,7 @@ interface ElevationServices {
   imageServer: UsgsImageServer;
   openTopoData: OpenTopoDataClient;
   sampler: ElevationSampler;
+  separateSurvey: OpenTopoDataClient | undefined;
 }
 
 let _services: ElevationServices | undefined;
@@ -460,21 +461,30 @@ let _services: ElevationServices | undefined;
  * Called from `createApp({ setup })`; `fetch` is the handler-level test seam.
  */
 export function initElevationServices(
-  config: Pick<ServerConfig, 'openTopoDataBaseUrl' | 'bathymetryDataset'>,
+  config: Pick<ServerConfig, 'openTopoDataBaseUrl' | 'bathymetryDataset' | 'bathymetryBaseUrl'>,
   { fetch = globalThis.fetch }: { fetch?: typeof globalThis.fetch } = {},
 ): void {
+  disposeElevationServices();
   const epqs = new UsgsEpqsClient({ fetch });
   const imageServer = new UsgsImageServer(fetch);
   const openTopoData = new OpenTopoDataClient({ fetch, baseUrl: config.openTopoDataBaseUrl });
+  const { bathymetryBaseUrl, bathymetryDataset } = config;
+  const separateSurvey =
+    bathymetryDataset && bathymetryBaseUrl && !openTopoData.serves(bathymetryBaseUrl)
+      ? new OpenTopoDataClient({ fetch, baseUrl: bathymetryBaseUrl })
+      : undefined;
   _services = {
     epqs,
     imageServer,
     openTopoData,
+    separateSurvey,
     sampler: new ElevationSampler({
       epqs,
       imageServer,
       openTopoData,
-      bathymetryDataset: config.bathymetryDataset,
+      bathymetry: bathymetryDataset
+        ? { client: separateSurvey ?? openTopoData, dataset: bathymetryDataset }
+        : undefined,
     }),
   };
 }
@@ -489,8 +499,10 @@ export function getElevationSampler(): ElevationSampler {
 
 /** Disposes every pacer. Called from `createApp({ teardown })`. */
 export function disposeElevationServices(): void {
-  _services?.epqs.dispose();
-  _services?.imageServer.dispose();
-  _services?.openTopoData.dispose();
+  if (!_services) return;
+  _services.epqs.dispose();
+  _services.imageServer.dispose();
+  _services.openTopoData.dispose();
+  _services.separateSurvey?.dispose();
   _services = undefined;
 }

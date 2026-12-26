@@ -44,10 +44,16 @@
         },
         {
           "name": "OPENTOPODATA_BASE_URL",
-          "description": "Open Topo Data instance URL. Terrain lookups require srtm30m and mapzen. Allow 100 locations per request. Defaults to the rate-limited public instance.",
+          "description": "Terrain URL without a query or fragment. Terrain lookups require srtm30m and mapzen. Allow 100 locations per request. Defaults to the rate-limited public instance.",
           "format": "string",
           "isRequired": false,
           "default": "https://api.opentopodata.org"
+        },
+        {
+          "name": "OPENTOPODATA_BATHYMETRY_BASE_URL",
+          "description": "Self-hosted Open Topo Data survey URL without a query or fragment. Leave blank to inherit OPENTOPODATA_BASE_URL. Bathymetry requires a private instance and a dataset name.",
+          "format": "string",
+          "isRequired": false
         },
         {
           "name": "OPENTOPODATA_BATHYMETRY_DATASET",
@@ -124,10 +130,16 @@
         },
         {
           "name": "OPENTOPODATA_BASE_URL",
-          "description": "Open Topo Data instance URL. Terrain lookups require srtm30m and mapzen. Allow 100 locations per request. Defaults to the rate-limited public instance.",
+          "description": "Terrain URL without a query or fragment. Terrain lookups require srtm30m and mapzen. Allow 100 locations per request. Defaults to the rate-limited public instance.",
           "format": "string",
           "isRequired": false,
           "default": "https://api.opentopodata.org"
+        },
+        {
+          "name": "OPENTOPODATA_BATHYMETRY_BASE_URL",
+          "description": "Self-hosted Open Topo Data survey URL without a query or fragment. Leave blank to inherit OPENTOPODATA_BASE_URL. Bathymetry requires a private instance and a dataset name.",
+          "format": "string",
+          "isRequired": false
         },
         {
           "name": "OPENTOPODATA_BATHYMETRY_DATASET",

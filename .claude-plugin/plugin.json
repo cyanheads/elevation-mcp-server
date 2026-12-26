@@ -49,7 +49,13 @@
     "OPENTOPODATA_BASE_URL": {
       "type": "string",
       "title": "Open Topo Data base URL",
-      "description": "Open Topo Data instance URL. Terrain lookups require srtm30m and mapzen. Allow 100 locations per request. Leave blank for the rate-limited public instance at https://api.opentopodata.org.",
+      "description": "Terrain URL without a query or fragment. Terrain lookups require srtm30m and mapzen. Allow 100 locations per request. Leave blank for the rate-limited public instance at https://api.opentopodata.org.",
+      "default": ""
+    },
+    "OPENTOPODATA_BATHYMETRY_BASE_URL": {
+      "type": "string",
+      "title": "Bathymetry base URL",
+      "description": "Self-hosted Open Topo Data survey URL without a query or fragment. Leave blank to inherit OPENTOPODATA_BASE_URL. Bathymetry requires a private instance and a dataset name.",
       "default": ""
     },
     "OPENTOPODATA_BATHYMETRY_DATASET": {
@@ -69,6 +75,7 @@
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
         "OPENTOPODATA_BASE_URL": "${user_config.OPENTOPODATA_BASE_URL}",
+        "OPENTOPODATA_BATHYMETRY_BASE_URL": "${user_config.OPENTOPODATA_BATHYMETRY_BASE_URL}",
         "OPENTOPODATA_BATHYMETRY_DATASET": "${user_config.OPENTOPODATA_BATHYMETRY_DATASET}",
         "ELEVATION_REPAIR_OPTIONAL_SCALARS": "${user_config.ELEVATION_REPAIR_OPTIONAL_SCALARS}",
         "ELEVATION_CLAMP_LIMITS": "${user_config.ELEVATION_CLAMP_LIMITS}"

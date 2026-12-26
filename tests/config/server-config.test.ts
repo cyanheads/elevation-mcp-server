@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const VAR = 'OPENTOPODATA_BASE_URL';
 const PUBLIC = 'https://api.opentopodata.org';
 const RASTER = 'OPENTOPODATA_BATHYMETRY_DATASET';
+const SURVEY = 'OPENTOPODATA_BATHYMETRY_BASE_URL';
 
 /** A fresh module copy, so the config cache starts empty. */
 async function freshConfigModule() {
@@ -19,59 +20,69 @@ async function freshConfigModule() {
   return import('@/config/server-config.js');
 }
 
-it.each(['', 'chart'])('advertises only callable tools over stdio with dataset "%s"', (dataset) => {
-  const input = [
-    {
-      id: 1,
-      method: 'initialize',
-      params: {
-        protocolVersion: '2025-06-18',
-        capabilities: {},
-        clientInfo: { name: 'test', version: '1' },
+it.each([
+  ['http://localhost:5000', '', ''],
+  ['http://localhost:5000', '', 'chart'],
+  ['', 'http://localhost:5000', ''],
+  ['', 'http://localhost:5000', 'chart'],
+])(
+  'advertises only callable tools over stdio with terrain "%s", survey "%s" and dataset "%s"',
+  (terrainUrl, surveyUrl, dataset) => {
+    const input = [
+      {
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'test', version: '1' },
+        },
       },
-    },
-    { method: 'notifications/initialized' },
-    { id: 2, method: 'tools/list', params: {} },
-  ]
-    .map((message) => JSON.stringify({ jsonrpc: '2.0', ...message }))
-    .join('\n');
-  const output = execFileSync('bun', ['run', 'src/index.ts'], {
-    env: {
-      ...process.env,
-      MCP_TRANSPORT_TYPE: 'stdio',
-      MCP_LOG_LEVEL: 'error',
-      DO_NOT_TRACK: '1',
-      [VAR]: 'http://localhost:5000',
-      [RASTER]: dataset,
-    },
-    input: `${input}\n`,
-    encoding: 'utf8',
-    timeout: 10000,
-  });
-  const listing = z.object({
-    id: z.literal(2),
-    result: z.object({ tools: z.array(z.object({ name: z.string() })) }),
-  });
-  const response = output
-    .trim()
-    .split('\n')
-    .map((line) => listing.safeParse(JSON.parse(line)))
-    .find((result) => result.success);
-  const terrain = [
-    'elevation_get_points',
-    'elevation_get_profile',
-    'elevation_get_grid',
-    'elevation_check_line_of_sight',
-  ];
-  expect(response?.data.result.tools.map((entry) => entry.name).sort()).toEqual(
-    (dataset ? [...terrain, 'elevation_get_bathymetry'] : terrain).sort(),
-  );
-});
+      { method: 'notifications/initialized' },
+      { id: 2, method: 'tools/list', params: {} },
+    ]
+      .map((message) => JSON.stringify({ jsonrpc: '2.0', ...message }))
+      .join('\n');
+    const output = execFileSync('bun', ['run', 'src/index.ts'], {
+      env: {
+        ...process.env,
+        MCP_TRANSPORT_TYPE: 'stdio',
+        MCP_LOG_LEVEL: 'error',
+        DO_NOT_TRACK: '1',
+        [VAR]: terrainUrl,
+        [SURVEY]: surveyUrl,
+        [RASTER]: dataset,
+      },
+      input: `${input}\n`,
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    const listing = z.object({
+      id: z.literal(2),
+      result: z.object({ tools: z.array(z.object({ name: z.string() })) }),
+    });
+    const response = output
+      .trim()
+      .split('\n')
+      .map((line) => listing.safeParse(JSON.parse(line)))
+      .find((result) => result.success);
+    const terrain = [
+      'elevation_get_points',
+      'elevation_get_profile',
+      'elevation_get_grid',
+      'elevation_check_line_of_sight',
+    ];
+    expect(response?.data.result.tools.map((entry) => entry.name).sort()).toEqual(
+      (dataset ? [...terrain, 'elevation_get_bathymetry'] : terrain).sort(),
+    );
+  },
+);
 
 describe('getServerConfig', () => {
   beforeEach(() => {
     vi.unstubAllEnvs();
     vi.stubEnv(RASTER, undefined);
+    vi.stubEnv(SURVEY, undefined);
   });
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -82,6 +93,56 @@ describe('getServerConfig', () => {
     const { PUBLIC_OPENTOPODATA_BASE_URL } = await freshConfigModule();
     expect(PUBLIC_OPENTOPODATA_BASE_URL).toBe(PUBLIC);
   });
+
+  it.each(['?', '#', '?x=1', '#fragment'])(
+    'rejects %s on either URL without a dataset',
+    async (suffix) => {
+      for (const key of [VAR, SURVEY]) {
+        vi.stubEnv(VAR, '');
+        vi.stubEnv(key, `http://localhost/maps${suffix}`);
+        const { getServerConfig } = await freshConfigModule();
+        expect(getServerConfig).toThrow(key);
+      }
+    },
+  );
+
+  it.each(['http://topo', 'https://[::1]:5000/raster/', 'http://127.0.0.1/maps%23%3F'])(
+    'accepts a separate survey on %s',
+    async (url) => {
+      vi.stubEnv(VAR, '');
+      vi.stubEnv(SURVEY, ` ${url} `);
+      vi.stubEnv(RASTER, 'chart');
+      const { getServerConfig } = await freshConfigModule();
+      expect(getServerConfig()).toMatchObject({
+        openTopoDataBaseUrl: PUBLIC,
+        bathymetryBaseUrl: url,
+        bathymetryDataset: 'chart',
+      });
+    },
+  );
+
+  it.each([undefined, '', '  ', `$${'{user_config.OPENTOPODATA_BATHYMETRY_BASE_URL}'}`])(
+    'inherits a private terrain URL for survey setting %s',
+    async (value) => {
+      vi.stubEnv(VAR, 'http://topo');
+      vi.stubEnv(SURVEY, value);
+      vi.stubEnv(RASTER, 'chart');
+      const { getServerConfig } = await freshConfigModule();
+      expect(getServerConfig().bathymetryBaseUrl).toBeUndefined();
+      expect(getServerConfig().bathymetryDataset).toBe('chart');
+    },
+  );
+
+  it.each([PUBLIC, 'http://API.OpenTopoData.org.:5000/path', 'ftp://localhost', 'broken'])(
+    'rejects %s even with private terrain',
+    async (url) => {
+      vi.stubEnv(VAR, 'http://topo');
+      vi.stubEnv(SURVEY, url);
+      vi.stubEnv(RASTER, 'chart');
+      const { getServerConfig } = await freshConfigModule();
+      expect(getServerConfig).toThrow(SURVEY);
+    },
+  );
 
   it.each([undefined, '', '  ', `$${'{user_config.OPENTOPODATA_BATHYMETRY_DATASET}'}`])(
     'leaves bathymetry off for %s',

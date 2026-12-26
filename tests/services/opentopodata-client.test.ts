@@ -95,6 +95,13 @@ function codeOf(error: unknown): number {
 }
 
 describe('OpenTopoDataClient request', () => {
+  it('keeps the private dataset off the public instance', async () => {
+    const { client, http } = setup(echo());
+    await expect(
+      client.lookupBathymetry([SEATTLE], 'bay', () => providerOptions()),
+    ).rejects.toMatchObject({ data: { reason: 'opentopodata_config_rejected' } });
+    expect(http.calls).toHaveLength(0);
+  });
   it('POSTs exactly {locations, interpolation}, latitude first at 6 decimals, pipe-delimited', async () => {
     const { client, http } = setup(echo());
     await client.lookup(OTD_MIXED_POINTS, providerOptions());
@@ -160,6 +167,23 @@ describe('OpenTopoDataClient request', () => {
     await expect(client.lookup([SEATTLE], providerOptions())).resolves.toHaveLength(1);
     expect(http.calls).toHaveLength(1);
   });
+
+  it.each(['.', '%2e', 'x/..', 'x/%2E.', 'x/.%2e', 'x/%2e%2E///'])(
+    'keeps the gateway path distinct when it ends in a dot segment (%s)',
+    async (suffix) => {
+      const http = createFetchMock([{ method: 'POST', match: () => true, respond: echo() }]);
+      const base = 'https://gateway.example.test/topo';
+      const client = new OpenTopoDataClient({ baseUrl: `${base}//${suffix}`, fetch: http.fetch });
+      try {
+        await client.lookup([SEATTLE], providerOptions());
+        expect(new URL(http.calls[0]!.request.url).pathname).toBe(`/topo/${OTD_PATH}`);
+        expect(client.serves(base)).toBe(false);
+        expect(client.serves(`${base}//.`)).toBe(true);
+      } finally {
+        client.dispose();
+      }
+    },
+  );
 
   it('sends 100 locations in one request', async () => {
     const points = Array.from({ length: 100 }, (_v, i) => ({ lat: i / 10, lon: i / 5 }));
@@ -898,7 +922,7 @@ describe('OpenTopoDataClient redirects', () => {
   );
 
   it.each([301, 302, 303, 307, 308])(
-    'rejects a %i from a self-hosted instance as configuration: set OPENTOPODATA_BASE_URL to where it points',
+    'rejects a self-hosted %i and asks for the direct terrain base URL without endpoint paths',
     async (status) => {
       const { client, http } = setup(redirect(status), {
         baseUrl: OTD_SELF_HOSTED_BASE_URL,
@@ -910,7 +934,7 @@ describe('OpenTopoDataClient redirects', () => {
       expect(http.calls[0]!.request.redirect).toBe('manual');
       expect(codeOf(error)).toBe(JsonRpcErrorCode.ConfigurationError);
       expect((error as McpError).message).toBe(
-        `The Open Topo Data instance answered HTTP ${status}, a redirect this server does not follow; set OPENTOPODATA_BASE_URL to the URL the instance redirects to.`,
+        `The Open Topo Data instance answered HTTP ${status}. This server does not follow redirects. Confirm the direct base URL for OPENTOPODATA_BASE_URL with the operator, excluding /v1/... and /datasets.`,
       );
       expect(dataOf(error)).toStrictEqual({
         reason: 'opentopodata_config_rejected',

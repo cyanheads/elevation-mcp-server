@@ -1541,11 +1541,84 @@ describe('ElevationSampler.sample: logging', () => {
 describe('elevation services lifecycle', () => {
   afterEach(() => {
     disposeElevationServices();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
+
+  it.each([
+    ['http://LOCALHOST:80/maps///', 4, 1],
+    ['http://localhost/bay', 5, 2],
+  ] as const)(
+    'shares only equivalent instance pacers with %s',
+    async (bathymetryBaseUrl, starts, clients) => {
+      vi.useFakeTimers();
+      const dispose = vi.spyOn(OpenTopoDataClient.prototype, 'dispose');
+      const gate = Promise.withResolvers<void>();
+      const http = createFetchMock([
+        {
+          method: 'POST',
+          match: () => true,
+          respond: async (request) => {
+            await gate.promise;
+            return otdByPoint(() => ({
+              dataset: request.url.endsWith('/bay') ? 'bay' : 'srtm30m',
+              elevation: 1,
+            }))(request);
+          },
+        },
+      ]);
+      initElevationServices(
+        {
+          openTopoDataBaseUrl: 'http://localhost/maps',
+          bathymetryBaseUrl,
+          bathymetryDataset: 'bay',
+        },
+        { fetch: http.fetch },
+      );
+      const sampler = getElevationSampler();
+      const calls = Promise.all([
+        ...Array.from({ length: 4 }, () => sampler.sample([LONDON], 'auto', createMockContext())),
+        sampler.sampleBathymetry([LONDON], createMockContext()),
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+      const active = http.calls.length;
+      gate.resolve();
+      await calls;
+      disposeElevationServices();
+      disposeElevationServices();
+      expect(active).toBe(starts);
+      expect(dispose).toHaveBeenCalledTimes(clients);
+      expect(new Set(dispose.mock.contexts).size).toBe(clients);
+    },
+  );
 
   it('refuses the sampler before initialization', () => {
     disposeElevationServices();
     expect(() => getElevationSampler()).toThrow(/not initialized/);
+  });
+
+  it('shares one private instance when only a dataset is configured', async () => {
+    const base = 'http://localhost:5000/maps';
+    const http = createFetchMock([
+      { method: 'POST', match: `${base}/v1/srtm30m,mapzen`, respond: otdByPoint() },
+      {
+        method: 'POST',
+        match: `${base}/v1/bay`,
+        respond: otdByPoint(() => ({ dataset: 'bay', elevation: -8 })),
+      },
+    ]);
+    initElevationServices(
+      { openTopoDataBaseUrl: base, bathymetryDataset: 'bay' },
+      { fetch: http.fetch },
+    );
+    const sampler = getElevationSampler();
+    expect(await sampler.sample([LONDON], 'auto', createMockContext())).toMatchObject([
+      { dataset: 'srtm30m' },
+    ]);
+    expect(await sampler.sampleBathymetry([LONDON], createMockContext())).toMatchObject({
+      points: [{ dataset: 'bay', value: -8 }],
+    });
+    expect(http.calls).toHaveLength(2);
   });
 
   it('builds a sampler over the injected fetch and the configured base URL', async () => {

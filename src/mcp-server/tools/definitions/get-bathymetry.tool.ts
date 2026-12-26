@@ -1,5 +1,5 @@
 /**
- * @fileoverview Raw point readings from the operator's bathymetry raster.
+ * @fileoverview Bilinear point samples from the operator's bathymetry raster.
  * @module mcp-server/tools/definitions/get-bathymetry
  */
 import { disabledTool, tool, z } from '@cyanheads/mcp-ts-core';
@@ -25,15 +25,21 @@ const reading = z
     z
       .object({
         ...coordinate,
-        status: z.literal('ok').describe('The raster supplied a numeric value.'),
+        status: z
+          .literal('ok')
+          .describe(
+            'Open Topo Data returned a numeric bilinear sample, rounded for integer rasters.',
+          ),
         value: z
           .number()
-          .describe('Signed raster value in native units, without conversion or rounding.'),
+          .describe(
+            'Signed bilinear sample in native units, preserved as returned. Open Topo Data rounds results for integer rasters.',
+          ),
         dataset: z
           .string()
           .describe('Dataset that supplied the value, including the child name for a composite.'),
       })
-      .describe('A native reading and the raster that supplied it.'),
+      .describe('A bilinear sample and its source raster. Integer rasters yield rounded samples.'),
     z
       .object({
         ...coordinate,
@@ -46,7 +52,7 @@ const reading = z
 const definition = tool('elevation_get_bathymetry', {
   title: 'Get Bathymetry Values',
   description:
-    'Sample the operator’s private Open Topo Data bathymetry raster at up to 100 points. Submit 1–1,000 positions and continue with originalPoints.slice(next_offset) until next_offset is null. Only the first 100 are validated and sampled. Values retain their native sign and units. A null reading returns no_data. These samples cannot establish water coverage, regulatory depth or navigational clearance.',
+    'Sample the operator’s private bathymetry raster. Open Topo Data uses bilinear interpolation and rounds results for integer rasters. Samples can miss shallow spots. Submit 1–1,000 positions and continue with originalPoints.slice(next_offset) until next_offset is null. Only the first 100 are validated and sampled. Values retain their native sign and units. A null reading returns no_data. These samples cannot establish water coverage, regulatory depth or navigational clearance.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   auth: ['tool:elevation_get_bathymetry:read'],
   input: z.object({ points: PointsSchema }),
@@ -93,7 +99,7 @@ const definition = tool('elevation_get_bathymetry', {
       code: JsonRpcErrorCode.ConfigurationError,
       when: 'The private instance refused the request, redirected it or returned an unrelated dataset.',
       recovery:
-        'Before retrying elevation_get_bathymetry, ask the operator to check OPENTOPODATA_BASE_URL, OPENTOPODATA_BATHYMETRY_DATASET, the location limit and any child names in /datasets.',
+        'Before retrying elevation_get_bathymetry, ask the operator to check OPENTOPODATA_BATHYMETRY_BASE_URL (OPENTOPODATA_BASE_URL when unset), OPENTOPODATA_BATHYMETRY_DATASET, the location limit and any child names in /datasets.',
       retryable: false,
       thrownBy: 'service',
     },
@@ -119,7 +125,7 @@ const definition = tool('elevation_get_bathymetry', {
       attribution: progress.points_with_data
         ? 'Self-hosted Open Topo Data. See each point’s dataset and consult the operator for the original source and credit requirements.'
         : 'Self-hosted Open Topo Data returned no raster values.',
-      notice: `Check the raster metadata for units, sign convention, vertical reference and numeric NODATA codes. Values alone cannot establish water coverage, regulatory depth or navigational clearance.${missing}`,
+      notice: `Bilinear interpolation blends neighboring cells and can miss shallow spots. Open Topo Data rounds results for integer rasters. A sample can differ from the nearest cell and cannot establish minimum depth. Check the raster metadata for units, sign convention, vertical reference and numeric NODATA codes. Values alone cannot establish water coverage, regulatory depth or navigational clearance.${missing}`,
     });
     return {
       points,
@@ -158,5 +164,5 @@ export const getBathymetryTool = getServerConfig().bathymetryDataset
   ? definition
   : disabledTool(definition, {
       reason: 'No private bathymetry raster is configured.',
-      hint: 'Set OPENTOPODATA_BASE_URL to a self-hosted instance and OPENTOPODATA_BATHYMETRY_DATASET to one installed dataset name.',
+      hint: 'Set OPENTOPODATA_BATHYMETRY_DATASET to one installed dataset name. Set OPENTOPODATA_BATHYMETRY_BASE_URL if the survey uses a separate instance or OPENTOPODATA_BASE_URL is public.',
     });

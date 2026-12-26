@@ -15,6 +15,16 @@ const onPublicHost = (openTopoDataBaseUrl: string) =>
   buildServerInstructions({ openTopoDataBaseUrl });
 
 describe('buildServerInstructions', () => {
+  it('keeps public terrain quotas alongside a private survey', () => {
+    const text = buildServerInstructions({
+      openTopoDataBaseUrl: 'https://api.opentopodata.org',
+      bathymetryDataset: 'bay',
+    });
+    expect(text).toContain(PUBLIC_SENTENCE);
+    expect(text).toContain('elevation_get_bathymetry');
+    expect(text).toContain('unknown units, sign convention and vertical reference');
+    expect(text.length).toBeLessThan(MAX_INSTRUCTIONS_LENGTH);
+  });
   it('ends with the public-instance sentence on the public host', () => {
     const text = onPublicHost('https://api.opentopodata.org');
     expect(text.endsWith(` ${PUBLIC_SENTENCE}`)).toBe(true);

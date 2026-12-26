@@ -5,8 +5,11 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createFetchMock, type FetchMockResponder } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
+import { checkLineOfSightTool } from '@/mcp-server/tools/definitions/check-line-of-sight.tool.js';
 import { getBathymetryTool as tool } from '@/mcp-server/tools/definitions/get-bathymetry.tool.js';
+import { getGridTool } from '@/mcp-server/tools/definitions/get-grid.tool.js';
 import { getPointsTool } from '@/mcp-server/tools/definitions/get-points.tool.js';
+import { getProfileTool } from '@/mcp-server/tools/definitions/get-profile.tool.js';
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import {
   disposeElevationServices,
@@ -58,6 +61,20 @@ const run = (points: unknown = point) => runTool(tool, { points });
 afterEach(() => {
   disposeElevationServices();
   vi.useRealTimers();
+});
+
+it('describes bilinear samples and upstream integer rounding throughout the schema', () => {
+  const ok = tool.output.shape.points.element.options[0];
+  for (const description of [
+    tool.description,
+    ok.description,
+    ok.shape.status.description,
+    ok.shape.value.description,
+  ]) {
+    expect(description).toMatch(/bilinear/i);
+    expect(description).toMatch(/round/i);
+    expect(description).toMatch(/integer rasters/i);
+  }
 });
 
 it('has a separate read scope and no terrain-only recovery hints', () => {
@@ -119,6 +136,16 @@ it('samples the encoded dataset without interpreting values or changing terrain 
     ok(47, -32768),
   ]);
   expect(data.notice).toContain('outside coverage');
+  for (const phrase of [
+    'bilinear',
+    'integer rasters',
+    'nearest cell',
+    'minimum depth',
+    'shallow',
+  ]) {
+    expect(data.notice.toLowerCase()).toContain(phrase);
+    expect(contentText(result).toLowerCase()).toContain(phrase);
+  }
   expect(data.attribution).toContain('Self-hosted Open Topo Data');
   const text = contentText(result);
   for (const leaf of leafStrings(data)) expect(text).toContain(leaf);
@@ -144,6 +171,7 @@ it('preserves duplicate misses through successive pages without a catalog reques
     });
     expect(data.points).toEqual(Array(count).fill({ lat: 1, lon: 2, status: 'no_data' }));
     expect(data.attribution).toContain('no raster values');
+    expect(data.notice).toMatch(/bilinear/i);
     expect(contentText(result)).toContain(data.attribution);
     expect(contentText(result)).toContain(data.notice);
     expect(contentText(result)).toContain(
@@ -153,6 +181,81 @@ it('preserves duplicate misses through successive pages without a catalog reques
   }
   expect(http.calls).toHaveLength(3);
 });
+
+it.each([
+  ['https://api.opentopodata.org', 'EGM96'],
+  ['https://example.test/terrain', 'self-hosted'],
+])(
+  'keeps all terrain tools on %s and verifies survey children privately',
+  async (terrain, reference) => {
+    const terrainUrl = `${terrain}/v1/srtm30m,mapzen`;
+    const http = createFetchMock([
+      { method: 'POST', match: terrainUrl, respond: otdByPoint() },
+      { method: 'POST', match: url, respond: child },
+      { method: 'GET', match: `${base}/datasets`, respond: () => listing(['west']) },
+    ]);
+    initElevationServices(
+      { openTopoDataBaseUrl: terrain, bathymetryBaseUrl: `${base}///`, bathymetryDataset: name },
+      { fetch: http.fetch },
+    );
+    vi.useFakeTimers();
+    const p = { lat: 43.3, lon: -8.4 };
+    const q = { lat: 43.31, lon: -8.39 };
+    const outcome = await settleWithFakeTimers(run([p]));
+    if (outcome.status === 'rejected') throw outcome.reason;
+    expect(structured(outcome.value).points).toMatchObject([{ dataset: 'west', value: 9 }]);
+    expect(contentText(outcome.value)).toContain('west');
+    for (const [definition, input] of [
+      [getPointsTool, { points: [p] }],
+      [getProfileTool, { path: [p, q], samples: 3 }],
+      [getGridTool, { south: p.lat, north: q.lat, west: p.lon, east: q.lon, rows: 2, cols: 2 }],
+      [checkLineOfSightTool, { observer: p, target: q, samples: 3 }],
+    ] as const) {
+      for (const source of ['auto', 'opentopodata']) {
+        const response = await settleWithFakeTimers(runTool(definition, { ...input, source }));
+        if (response.status === 'rejected') throw response.reason;
+        const data = structured(response.value);
+        expect(data.attribution).toContain('SRTM GL1');
+        expect(data.vertical_reference).toContain(reference);
+        expect(contentText(response.value)).toContain(data.vertical_reference);
+      }
+    }
+    expect(http.calls.map((call) => call.request.url)).toEqual([
+      url,
+      `${base}/datasets`,
+      ...Array(8).fill(terrainUrl),
+    ]);
+  },
+);
+
+it.each([301, 400, 401, 403, 404])(
+  'names the survey URL on HTTP %i and never retries against terrain',
+  async (status) => {
+    const http = createFetchMock([
+      { method: 'POST', match: url, respond: () => otdResponse(OTD_400_UNKNOWN_DATASET, status) },
+    ]);
+    initElevationServices(
+      {
+        openTopoDataBaseUrl: 'https://api.opentopodata.org',
+        bathymetryBaseUrl: base,
+        bathymetryDataset: name,
+      },
+      { fetch: http.fetch },
+    );
+    vi.useFakeTimers();
+    const result = await settleWithFakeTimers(run());
+    if (result.status === 'rejected') throw result.reason;
+    const error = expectDeclaredError(
+      tool,
+      result.value,
+      'opentopodata_config_rejected',
+      JsonRpcErrorCode.ConfigurationError,
+    );
+    expect(error.message).toContain('OPENTOPODATA_BATHYMETRY_BASE_URL');
+    expect(error.data?.recovery.hint).toContain('OPENTOPODATA_BATHYMETRY_BASE_URL');
+    expect(http.calls.map((call) => call.request.url)).toEqual([url]);
+  },
+);
 
 it('keeps invalid positions out of the network, validating a tail only on its own page', async () => {
   const http = setup(hit);
@@ -203,8 +306,8 @@ it.each([
     () => listing(['west']),
   ],
   ['unknown parent', child, () => Response.json({ status: 'OK', results: [] })],
-  ['catalog redirect', child, () => Response.redirect('https://other.example.test/')],
-] as const)('rejects %s without fallback', async (_, respond, catalog) => {
+  ['catalog redirect', child, () => Response.redirect('https://other.example.test/datasets')],
+] as const)('rejects %s without fallback', async (scenario, respond, catalog) => {
   setup(respond, catalog);
   const error = expectDeclaredError(
     tool,
@@ -213,6 +316,12 @@ it.each([
     JsonRpcErrorCode.ConfigurationError,
   );
   expect(error.data?.retryable).toBe(false);
+  expect(error.message).toContain('OPENTOPODATA_BATHYMETRY_BASE_URL');
+  expect(error.message).toContain('OPENTOPODATA_BASE_URL');
+  if (scenario === 'catalog redirect') {
+    expect(error.message).toContain('direct base URL');
+    expect(error.message).toContain('excluding /v1/... and /datasets');
+  }
   expect(JSON.stringify(error)).not.toMatch(/mapzen|srtm30m|other.example/);
 });
 

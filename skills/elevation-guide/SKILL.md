@@ -4,7 +4,7 @@ description: Assess routes, refine candidate high points, size antennas, check v
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -50,5 +50,7 @@ Read the required heights as alternatives. Each assumes the other mast stays at 
 ### Check an installed bathymetry survey
 
 Look for elevation_get_bathymetry in the connected server’s tool list. If it is absent, a Mapzen point over open water may provide regional seafloor context, but cannot stand in for a named survey. If available, check the actual dataset on each hit against the requested survey. A group can return different child rasters along one transect.
+
+Treat each hit as a bilinear sample. Open Topo Data blends neighboring cells and rounds results for integer rasters. A sample can differ from the nearest cell and miss a shallow spot. Do not report it as minimum depth.
 
 Match the survey metadata to each answering dataset before combining readings. Keep gaps in place. A threshold comparison also needs the same units, sign convention and datum on both sides. Report unresolved comparisons explicitly. The raster alone cannot certify regulatory or navigational clearance.

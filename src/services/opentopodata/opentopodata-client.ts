@@ -35,6 +35,8 @@ import {
 const PUBLIC_HOST = 'api.opentopodata.org';
 const DATASET_STACK = 'srtm30m,mapzen';
 const SERVICE = 'Open Topo Data';
+const TERRAIN_URL = 'OPENTOPODATA_BASE_URL';
+const SURVEY_URL = 'OPENTOPODATA_BATHYMETRY_BASE_URL (OPENTOPODATA_BASE_URL when unset)';
 const ATTEMPT_TIMEOUT_MS = 15_000;
 /** Observed 14.9 KB at 100 locations. */
 const MAX_BODY_BYTES = 64 * 1024;
@@ -56,6 +58,15 @@ interface Query<T> {
   body?: string;
   decode: (results: unknown[]) => T[];
   path: string;
+  setting: typeof TERRAIN_URL | typeof SURVEY_URL;
+}
+
+/** Match endpoints as fetch sees them, retaining the gateway path prefix. */
+function normalizeInstanceUrl(url: string): string {
+  let end = url.length;
+  while (url[end - 1] === '/') end--;
+  // Resolve dot segments with the endpoint separator in place. A preceding empty segment is significant.
+  return new URL(`${url.slice(0, end)}/`).href.slice(0, -1);
 }
 
 /** True when `baseUrl` points at the public instance, which gets the published-limit pacers. */
@@ -136,9 +147,7 @@ export class OpenTopoDataClient {
   readonly #publicInstance: boolean;
 
   constructor(options: OpenTopoDataClientOptions) {
-    let end = options.baseUrl.length;
-    while (options.baseUrl[end - 1] === '/') end--;
-    const baseUrl = options.baseUrl.slice(0, end);
+    const baseUrl = normalizeInstanceUrl(options.baseUrl);
     this.#baseUrl = baseUrl;
     this.#fetch = options.fetch;
     this.#publicInstance = isPublicOpenTopoDataInstance(baseUrl);
@@ -150,6 +159,11 @@ export class OpenTopoDataClient {
   /** Whether this client queries the published public dataset stack. */
   get publicInstance(): boolean {
     return this.#publicInstance;
+  }
+
+  /** Equivalent base URLs share one pacer, including the cooldown after a 429. */
+  serves(baseUrl: string): boolean {
+    return this.#baseUrl === normalizeInstanceUrl(baseUrl);
   }
 
   /** Looks up 1–100 points in one request; coordinates are sent at 6 decimals. */
@@ -187,11 +201,18 @@ export class OpenTopoDataClient {
     name: string,
     options: () => ProviderCallOptions,
   ): Promise<RasterReading[]> {
+    if (this.#publicInstance) {
+      throw configurationError(`Set ${SURVEY_URL} to a self-hosted instance for bathymetry.`, {
+        reason: 'opentopodata_config_rejected',
+        retryable: false,
+      });
+    }
     const readings = await this.#request(pointQuery(points, name), options());
     if (readings.some((reading) => reading && reading.dataset !== name)) {
       const children = await this.#request(
         {
           path: '/datasets',
+          setting: SURVEY_URL,
           decode(results) {
             const dataset = results.find((row) => isRecord(row) && row.name === name);
             if (!isRecord(dataset)) return [];
@@ -211,7 +232,7 @@ export class OpenTopoDataClient {
         if (reading && !verified.has(reading.dataset))
           throw configRejected(
             200,
-            `The ${SERVICE} response names a dataset outside the configured bathymetry dataset. Check OPENTOPODATA_BATHYMETRY_DATASET and the instance's /datasets listing.`,
+            `The ${SERVICE} response names a dataset outside the configured bathymetry dataset. Check OPENTOPODATA_BATHYMETRY_DATASET and the /datasets listing at ${SURVEY_URL}.`,
           );
       }
     }
@@ -314,13 +335,13 @@ export class OpenTopoDataClient {
               )
             : configRejected(
                 status,
-                `The ${SERVICE} instance answered HTTP ${status}, a redirect this server does not follow; set OPENTOPODATA_BASE_URL to the URL the instance redirects to.`,
+                `The ${SERVICE} instance answered HTTP ${status}. This server does not follow redirects. Confirm the direct base URL for ${query.setting} with the operator, excluding /v1/... and /datasets.`,
               );
         }
-        if (status === 400) throw await classifyBadRequest(response, ctx);
+        if (status === 400) throw await classifyBadRequest(response, ctx, query.setting);
         if (status === 401 || status === 403 || status === 404) {
           await discardBody(response);
-          throw configRejected(status);
+          throw instanceRefused(status, query.setting);
         }
         const error = await httpErrorFromResponse(response, {
           service: SERVICE,
@@ -372,6 +393,7 @@ function pointQuery(points: readonly LatLon[], bathymetryDataset?: string): Quer
   });
   return {
     path: `/v1/${terrain ? DATASET_STACK : encodeURIComponent(bathymetryDataset)}`,
+    setting: terrain ? TERRAIN_URL : SURVEY_URL,
     body,
     decode(results) {
       if (results.length !== sent.length) {
@@ -424,7 +446,11 @@ function echoesLocation(echo: unknown, sent: { lat: string; lon: string }): bool
  * Neither is retried; the upstream text reaches only the process log, never
  * the caller.
  */
-async function classifyBadRequest(response: Response, ctx: Context): Promise<McpError> {
+async function classifyBadRequest(
+  response: Response,
+  ctx: Context,
+  setting: string,
+): Promise<McpError> {
   const text = await readBoundedText(response, MAX_ERROR_BODY_BYTES);
   let message: string | undefined;
   if (text !== undefined) {
@@ -441,7 +467,7 @@ async function classifyBadRequest(response: Response, ctx: Context): Promise<Mcp
     kind: instanceLimitation ? 'config_rejection' : 'request_rejected',
     text: message ?? text ?? '',
   });
-  if (instanceLimitation) return configRejected(400);
+  if (instanceLimitation) return instanceRefused(400, setting);
   return internalError(
     `${SERVICE} rejected a request this server built (HTTP 400); this is a server bug.`,
     {
@@ -452,14 +478,17 @@ async function classifyBadRequest(response: Response, ctx: Context): Promise<Mcp
 }
 
 /**
- * The instance cannot serve this server's requests: it refused them (400, 401,
- * 403, 404), or it answered 200 from a dataset this server did not request.
- * Only the operator can fix either, so neither is retried.
+ * The instance refused this request (400, 401, 403, 404).
+ * Only the operator can fix it, so the client does not retry.
  */
-function configRejected(
-  status: number,
-  message = `The ${SERVICE} instance refused this server's requests with HTTP ${status}; check OPENTOPODATA_BASE_URL and the instance's datasets and location limit.`,
-): McpError {
+function instanceRefused(status: number, setting: string) {
+  return configRejected(
+    status,
+    `The ${SERVICE} instance refused this server's requests with HTTP ${status}; check ${setting} and the instance's datasets and location limit.`,
+  );
+}
+
+function configRejected(status: number, message: string): McpError {
   return configurationError(message, {
     reason: 'opentopodata_config_rejected',
     retryable: false,

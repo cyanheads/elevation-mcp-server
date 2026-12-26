@@ -10,6 +10,18 @@ import { isPublicOpenTopoDataInstance } from '@/services/opentopodata/opentopoda
 /** The public Open Topo Data instance, used when `OPENTOPODATA_BASE_URL` is unset. */
 export const PUBLIC_OPENTOPODATA_BASE_URL = 'https://api.opentopodata.org';
 
+// Bare ? and # also swallow the appended request path, even when URL.search and URL.hash are empty.
+const instanceUrl = z
+  .url({ protocol: /^https?$/, abort: true })
+  .refine(
+    (url) => !url.includes('?') && !url.includes('#'),
+    'Use a base URL without a query or fragment.',
+  );
+
+function blankAsUnset(value: unknown) {
+  return typeof value === 'string' && !value.trim() ? undefined : value;
+}
+
 const ServerConfigSchema = z
   .object({
     bathymetryDataset: z
@@ -26,25 +38,29 @@ const ServerConfigSchema = z
       .optional(),
     repairOptionalScalars: z.stringbool().default(true),
     clampLimits: z.stringbool().default(true),
-    openTopoDataBaseUrl: z
-      .preprocess(
-        (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
-        z.url({ protocol: /^https?$/ }).default(PUBLIC_OPENTOPODATA_BASE_URL),
-      )
-      .describe(
-        'Base URL of the Open Topo Data instance. Any URL other than the public instance is treated as a self-hosted instance.',
-      ),
+    openTopoDataBaseUrl: z.preprocess(
+      blankAsUnset,
+      instanceUrl.default(PUBLIC_OPENTOPODATA_BASE_URL),
+    ),
+    bathymetryBaseUrl: z.preprocess(
+      blankAsUnset,
+      instanceUrl
+        .refine(
+          (url) => !isPublicOpenTopoDataInstance(url),
+          'Use a self-hosted instance for bathymetry.',
+        )
+        .optional(),
+    ),
   })
   .refine(
-    ({ bathymetryDataset, openTopoDataBaseUrl }) =>
+    ({ bathymetryDataset, bathymetryBaseUrl, openTopoDataBaseUrl }) =>
       !bathymetryDataset ||
-      (URL.canParse(openTopoDataBaseUrl) &&
-        !isPublicOpenTopoDataInstance(openTopoDataBaseUrl) &&
-        !/[?#]/.test(openTopoDataBaseUrl)),
+      bathymetryBaseUrl !== undefined ||
+      !isPublicOpenTopoDataInstance(openTopoDataBaseUrl),
     {
       path: ['bathymetryDataset'],
       message:
-        'Set OPENTOPODATA_BASE_URL to a self-hosted instance without a query or fragment to enable bathymetry.',
+        'Set OPENTOPODATA_BATHYMETRY_BASE_URL to a self-hosted instance when terrain uses the public instance.',
     },
   );
 
@@ -58,6 +74,7 @@ export function getServerConfig(): ServerConfig {
     repairOptionalScalars: 'ELEVATION_REPAIR_OPTIONAL_SCALARS',
     clampLimits: 'ELEVATION_CLAMP_LIMITS',
     bathymetryDataset: 'OPENTOPODATA_BATHYMETRY_DATASET',
+    bathymetryBaseUrl: 'OPENTOPODATA_BATHYMETRY_BASE_URL',
     openTopoDataBaseUrl: 'OPENTOPODATA_BASE_URL',
   });
   return _config;
