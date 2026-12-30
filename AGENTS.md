@@ -2,9 +2,9 @@
 
 **Server:** elevation-mcp-server
 **Version:** 0.4.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -118,7 +118,8 @@ Conventions this surface holds to, and that a new tool inherits:
 - **Shared inputs live in `tools/shared/inputs.ts`.** Use `PointSchema` for coordinates, `SourceSchema` for terrain provider selection, `blankAsUnset` for optional scalars, and `boundedArray` for point lists. Mark numeric and boolean fields eligible for repair explicitly. Profile and sightline use `tools/shared/sample-count.ts` to validate and disclose requests served at the 250-sample cap.
 - **Attribution is required enrichment.** Each tool declares `notice` (optional) then `attribution` (required, rendered as the `Sources:` trailer), and writes `attribution` immediately after the sampler resolves, before any `ctx.fail` or notice branch, so every success path carries it. Notice fragments are joined, in the order `docs/design.md` lists them, into one `ctx.enrich.notice()` call.
 - **Error contracts are inline per tool.** Applicable service reasons carry `thrownBy: 'service'` and a recovery naming the tool itself; handler reasons (`degenerate_path`, `no_coverage`, `invalid_bbox`, `too_many_cells`, `same_endpoints`, `sightline_too_long`, `invalid_window`, `endpoint_no_data`) go through `ctx.fail`.
-- **Absent stays absent.** A point or sample without data omits `elevation_m`, `dataset`, and `resolution_m`; grid cells use `null` to keep matrix positions. Spot heights carry a UTC `YYYY-MM-DD` `acquisition_date` when the raster catalog supplies one. Missing dates omit the field and add a notice while preserving the elevation.
+- **Absent stays absent.** A point or sample without data omits `elevation_m`, `dataset`, and `resolution_m`. Grid cells use `null` to keep matrix positions. Keep 3DEP names and dates when available. `acquisition_date` is the catalog collection end at year, month or day precision. A missing end leaves the height intact and triggers a point notice or contributes to `acquisition_range.samples_without_dates` on computed tools.
+- **Index by route position.** Keep submitted indices through consecutive duplicate removal. Sample leg boundaries first. Grades use actual unrounded distances and leg totals use the same measured pairs as the summary.
 - **Geometry is pure.** `src/services/elevation/geometry.ts` does no I/O and reports degenerate inputs as values (`kind: 'degenerate'`, `kind: 'endpoint_no_data'`) that each tool maps to its own reason.
 - **`docs/design.md` is the spec.** Tool contracts, notice fragments, recovery strings, and the design decisions behind them live there; keep it in step when a contract changes.
 
@@ -264,6 +265,7 @@ src/
         point-page.ts                   # Shared point prefix validation and continuation
         sample-count.ts                 # Profile and sightline request validation and served cap
         outputs.ts                      # DatasetsUsedSchema, ResolutionRangeSchema, provenance summaries
+        raster-summary.ts               # 3DEP collection range, optional raster groups and text rendering
         format.ts                       # inlineText() and count wording for format() and notices
   services/
     elevation/
@@ -361,7 +363,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -440,7 +442,7 @@ import { getElevationSampler } from '@/services/elevation/elevation-sampler.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Declare regex and length constraints directly on read-only tools. The framework treats a rejected optional `''` as unset. Keep `blankAsUnset` for this server's optional scalars because it also handles configurable scalar repairs.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

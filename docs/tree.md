@@ -1,6 +1,6 @@
 # elevation-mcp-server - Directory Structure
 
-Generated on: 2026-12-14 23:25:42
+Generated on: 2026-12-30 06:49:57
 
 ```text
 elevation-mcp-server/
@@ -135,7 +135,6 @@ elevation-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -158,6 +157,7 @@ elevation-mcp-server/
 │   │   │       ├── inputs.ts
 │   │   │       ├── outputs.ts
 │   │   │       ├── point-page.ts
+│   │   │       ├── raster-summary.ts
 │   │   │       └── sample-count.ts
 │   │   └── server-instructions.ts
 │   ├── services/

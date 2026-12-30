@@ -4,7 +4,7 @@ description: Assess routes, refine candidate high points, size antennas, check v
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -14,7 +14,8 @@ Use elevation-mcp-server for sampled terrain analysis. Obtain place coordinates 
 ## Gates
 
 - Before reporting a named trail's gain or grade, obtain its actual vertices in travel order. Two endpoints produce a great-circle segment, not the trail between them. Convert GeoJSON's longitude-first positions to the tools' named coordinate fields rather than passing tuples through.
-- Before comparing route totals, inspect coverage, dataset provenance, and sample spacing for both routes. Missing samples are bridged in profile statistics; report that gap rather than presenting the totals as a complete measurement. Differences in source or sampling can affect a comparison.
+- Before comparing route totals, check coverage, sources, spacing and requested leg breaks on both routes. Changing the breaks can move samples and change the totals. Report gaps that the profile bridges.
+- Before dating a height, check the raster name and collection interval together. USGS can reassign a catalog ID, and rasters with the same name can cover different periods. A collection end describes the source raster. The ground at this point may have been measured earlier.
 - Before naming an area's summit, distinguish the highest sampled node from the highest terrain in the box. A smaller grid around a candidate improves its local sampling; it cannot prove that no higher feature lies between nodes elsewhere in the original area.
 - Before evaluating a sightline, establish the observer and target positions and their eye or antenna heights above the applicable surface. Do not substitute an absolute elevation for a height above ground.
 - If a sightline crosses water and needs an explicit water level, establish a vertical reference compatible with the sampled terrain before setting it. Zero and a provider choice do not establish compatibility. If the reference cannot be established, state that the water-adjusted clearance remains unresolved.
@@ -25,9 +26,17 @@ Use elevation-mcp-server for sampled terrain analysis. Obtain place coordinates 
 
 ### Assess a route
 
-Resolve the route's identity and obtain its polyline, then call elevation_get_profile on that geometry. Report the sampling and coverage alongside gain and grades. Use the returned extreme-grade distances to locate steep sections; matching a rounded grade against the sample list can select the wrong occurrence.
+Resolve the route's identity and obtain its polyline, then call elevation_get_profile on that geometry. Report coverage and mean spacing alongside gain and grades. Gaps can vary around waypoints, so use the returned extreme-grade distances to locate steep sections. Multiplying a sample index by the mean interval can put the climb in the wrong place, and matching a rounded grade can select the wrong occurrence.
 
-If the decision depends on a short section that the returned spacing does not resolve, profile that section's actual vertices separately. Label the section result separately from the whole-route totals: a different sampling interval can change cumulative ascent and descent. Increasing the count beyond the answering raster's detail does not recover finer terrain. Profile requests above 250 samples can be served at the cap. Check the notice and reported interval before treating a denser request as a denser result.
+For stages, locate each camp or pass in the submitted path before selecting break indices. A route can revisit the same coordinates. Check the returned leg boundaries before assigning a climb to a day. If stages merged, profile the individual sections to measure them separately. When a gap crosses a boundary, the next measured change belongs to the leg where coverage resumes. Leave an unmeasured climb unknown.
+
+For a named summit, check the sample's vertex index. A nearby high sample can miss the summit. Use elevation_get_points at the original coordinates for a skipped waypoint.
+
+If the decision depends on a short section between samples, profile that section's actual vertices separately. Label the section result separately from the whole-route totals because a different sampling interval can change cumulative ascent and descent. Increasing the count beyond the answering raster's detail does not recover finer terrain. Profile requests above 250 samples can be served at the cap. Check the notice and reported interval before treating a denser request as a denser result.
+
+### Compare survey coverage
+
+For a route, grid or sightline, check how many 3DEP samples lack dates before quoting a range. If a comparison depends on a particular survey, request the raster list and compare the names, dates and counts. The list alone cannot locate a survey boundary. Check individual positions with elevation_get_points and keep the vertical reference caveat even when the survey name matches.
 
 ### Refine a candidate high point and assess its view
 

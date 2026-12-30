@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/elevation-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/elevation-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/elevation-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/elevation-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/elevation-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/elevation-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -36,7 +36,7 @@ Elevation and terrain analysis anywhere on Earth, from USGS 3DEP (1–30 m acros
 | Tool | Description |
 |:---|:---|
 | `elevation_get_points` | Ground elevation at 1–100 coordinates, in meters and feet, with the dataset and resolution behind each value |
-| `elevation_get_profile` | Sample a route at evenly spaced points and summarize distance, ascent, descent, elevation range, and steepest grades |
+| `elevation_get_profile` | Sample a route through its waypoints and report distance, ascent, descent, elevation range, steepest grades and optional leg totals |
 | `elevation_get_grid` | Sample a node grid over a bounding box and report its highest and lowest points, mean elevation, and relief |
 | `elevation_check_line_of_sight` | Check terrain and radio clearance, estimate required endpoint heights and sample a section of the same sightline more densely |
 | `elevation_get_bathymetry` | Read signed values from one operator-selected raster on a self-hosted Open Topo Data instance (opt-in) |
@@ -49,11 +49,16 @@ The [elevation-guide](./skills/elevation-guide/SKILL.md) covers how to assess ro
 
 Every successful result includes `vertical_reference` on both response surfaces. Public SRTM uses EGM96; NAVD88 is typical for 3DEP in the conterminous US, but the returned raster reference is unverified and can vary elsewhere. Mapzen and self-hosted Open Topo Data references are unknown/variable. No-data-only results establish no height reference. Heights are returned without transformation; mixed datasets are not normalized to a common datum. `water_surface_m` needs a compatible terrain reference; zero or `source: opentopodata` alone does not establish compatibility.
 
+**3DEP collection dates** describe the source raster. A project can span several surveys, so a point may have been measured earlier than the last date shown. Dates retain the catalog's precision (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`).
+
+Profiles, grids and sightlines with 3DEP data return `acquisition_range`. Its `earliest` and `latest` cover samples with known end dates. A missing start uses the end for that comparison. Check `samples_without_dates` for 3DEP hits excluded from the range. Set `include_rasters: true` to list named rasters by sample count, largest first. The same name can appear with different collection dates.
+
 ### `elevation_get_points` <sub>tool</sub>
 
 - `points`: 1–1,000 `{lat, lon}` objects in decimal degrees (WGS84), or a single point. Only the first 100 are validated and sampled; the remainder stays unvalidated
 - `requested_points`, `processed_points`, and `remaining_points` count submitted positions, including duplicates and misses. `next_offset` is the index after this call's processed prefix, or `null` when exhausted; continue with `originalPoints.slice(next_offset)`, where `originalPoints` is the array submitted in that call. Use each newly submitted array for the next slice
-- Each point has status `ok` or `no_data`. Hits include elevation in meters and feet, the dataset, and resolution when available. 3DEP hits can include `raster_id` and a UTC `YYYY-MM-DD` acquisition date from the raster catalog. A missing date is omitted and flagged in the notice. `points_with_data` counts the hits
+- Each point has status `ok` or `no_data`. Hits include elevation in meters and feet, the dataset, and resolution when available. `points_with_data` counts the hits
+- 3DEP hits can include `raster_name` (project or tile), `acquisition_start_date` and `acquisition_date` (collection end). The notice flags missing end dates. USGS can reassign the catalog row number `raster_id`
 
 ---
 
@@ -69,7 +74,10 @@ Only available when the operator [configures a self-hosted dataset](#configurati
 
 ### `elevation_get_profile` <sub>tool</sub>
 
-- `path`: 2–1,000 vertices in travel order (consecutive duplicates dropped). `samples` takes 2–250 evenly spaced points along it, endpoints included (default 100). Requests of 251–1,000 are served at 250 with a notice by default
+- Submit 2–1,000 `path` vertices in travel order. The profile keeps both endpoints and moves nearby samples onto waypoints where spacing allows. `samples` defaults to 100 and accepts 2–250. Requests of 251–1,000 are served at 250 with a notice by default
+- `sample_interval_m` is average spacing. Grades use the distance between measured samples. A sample on a vertex carries its zero-based `vertex_index` in the submitted path. Consecutive duplicates keep the first index. The notice counts skipped waypoints
+- For stages, pass interior vertex indices in `leg_breaks`. For example, `[2, 5]` on an eight-vertex route requests legs 0–2, 2–5 and 5–7. Breaks take priority and can change which points are sampled. The notice names skipped breaks where legs merged
+- Each row in `legs` reports its boundary indices, distance and missing sample count. Ascent and descent are absent if no pair could be measured. Across a gap, the change counts in the leg where data resumes
 - `summary` carries `total_distance_m`, `ascent_m` / `descent_m` (and feet), start, end, min, and max elevation, `highest_point` / `lowest_point`, and `max_grade_pct` / `min_grade_pct` with where each occurs; ascent depends on the reported `sample_interval_m`. Fails as `degenerate_path` (under 1 m of route), `antipodal_path` (add an intermediate waypoint between the identified zero-based input vertices), or `no_coverage` (no sample has data)
 - `include_samples` (default `true`) returns `samples[]` (distance, position, elevation, grade, dataset, and resolution per sample); `false` omits it and the sample table, and the rest of the result is unchanged
 
@@ -171,7 +179,7 @@ See [Running the server](#running-the-server) for source and Docker setup.
 | `MCP_LOG_LEVEL` | Log level (`debug`, `info`, `warning`, `error`, etc.). | `info` |
 | `LOGS_DIR` | Directory for log files (Node.js only). Relative paths resolve from the server package. | `<app-root>/logs` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
-| `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
+| `MCP_USAGE_REPORTING` | Opt in to a daily summary of tool-call counts, failure types, and latency sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
 Both URLs accept HTTP or HTTPS and optional path prefixes. A query or fragment prevents startup. Each self-hosted instance allows four concurrent requests without rate windows. Terrain and survey calls to the same base URL share that limit. Allow at least 100 locations per request. Terrain calls to Open Topo Data require `srtm30m` and `mapzen`. Bathymetry calls work with just the named dataset.
 
@@ -190,7 +198,7 @@ See [`.env.example`](./.env.example) for every server setting and the common fra
 
 ### Usage reports
 
-Usage reports (telemetry) are **off by default**. Nothing is sent unless you set `MCP_USAGE_REPORTING=true`, and `DO_NOT_TRACK` is respected: any value other than `0`, `false`, `no`, or `off` keeps reports off.
+Usage reports (telemetry) are **off by default**. Set `MCP_USAGE_REPORTING=true` to opt in. The setting also accepts `1`, `yes`, `on`, `y` and `enabled`, ignoring case. Setting `DO_NOT_TRACK` to any nonempty value other than `0`, `false`, `no` or `off` keeps reports off.
 
 When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/reports` once a day and at shutdown: tool-call counts, failure types, latency, the server and runtime versions, OS, and CPU architecture. It identifies the install only by a keyed hash of a random ID and never includes argument values, results, error messages, environment values, or hostnames. Set `MCP_USAGE_REPORTING_ENDPOINT` to use your own receiver. [Full report format](https://github.com/cyanheads/mcp-ts-core/blob/main/framework-skills/api-telemetry/SKILL.md#usage-reports).
 
@@ -204,13 +212,13 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 - **Mixed models.** 3DEP is a bare-earth DEM, typically NAVD88 in the conterminous US; the exact returned raster reference is unverified and can vary elsewhere. Public SRTM is a radar surface model that partly includes canopy and buildings, using EGM96. Mapzen blends regional sources; self-hosted dataset names do not verify the reference. Heights are not transformed to a common datum, and datum alone does not explain differences between providers.
 - **Sampling.** Features narrower than the sample spacing are missed: a ridge between line-of-sight samples, a summit between grid nodes (re-grid a smaller box around `summary.highest` to refine it), short climbs between profile samples. Spacing is always reported.
 - **USGS 3DEP throughput.** EPQS starts about 10 point requests per second. When the EPQS queue cannot fit a call's remaining point lookups within the sampling budget, the call fails with `sampling_deadline_exceeded` and `data.retryAfter`. For a computed call this can happen after ImageServer batches have run.
-- **Acquisition dates.** A point lookup adds catalog dates within a separate phase bounded by the remaining sampling budget and 4 s. If that lookup times out or the catalog lacks a valid date, the point retains its elevation and the result flags the missing date.
+- **Acquisition dates.** Point lookups spend at most 4 s of the remaining sampling budget on catalog metadata. A timeout or missing end date leaves the elevation intact and triggers a notice. Computed tools use metadata from the batch response. Positions answered by EPQS count toward `samples_without_dates`. If no end dates are known, both range bounds are absent.
 - **Antimeridian.** A grid box cannot cross longitude 180, so split it into two calls. Paths and sightlines crossing it work. Open Topo Data receives −180° wherever a longitude rounds to +180° at six decimals. The returned coordinates keep their original sign.
 - **Line of sight** is limited to 1,000 km, where the parabolic curvature approximation overstates the midpoint rise by up to about 10 m. Its Fresnel check covers the first zone against the 60% bar at the chosen earth model, at the sample positions only, with no diffraction loss or worst-case k factor.
 
 ## Running the server
 
-Requires Bun 1.4.4+ or Node.js 24+. Both elevation providers are keyless. For heavy global use, set `OPENTOPODATA_BASE_URL` to a self-hosted Open Topo Data instance with `srtm30m`, `mapzen`, and at least 100 locations per request.
+Requires Bun 1.5.0+ or Node.js 24+. Both elevation providers are keyless. For heavy global use, set `OPENTOPODATA_BASE_URL` to a self-hosted Open Topo Data instance with `srtm30m`, `mapzen`, and at least 100 locations per request.
 
 ```sh
 git clone https://github.com/cyanheads/elevation-mcp-server.git
@@ -281,7 +289,7 @@ See [`CLAUDE.md`](./CLAUDE.md) for development guidelines and architectural rule
 
 | Dataset | `dataset` id | Served by | Terms |
 |:---|:---|:---|:---|
-| USGS 3D Elevation Program (3DEP) | `usgs_3dep` | USGS Elevation Point Query Service | Public domain (U.S. federal government work). Credit the U.S. Geological Survey, 3D Elevation Program. |
+| USGS 3D Elevation Program (3DEP) | `usgs_3dep` | USGS Elevation Point Query Service and [3DEP ImageServer](https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer) | Public domain (U.S. federal government work). Credit the U.S. Geological Survey, 3D Elevation Program. |
 | SRTM GL1 v3 | `srtm30m` | Open Topo Data | Public domain (NASA/USGS). |
 | Mapzen terrain tiles v1.1 | `mapzen` | Open Topo Data | Requires the multi-source attribution below. |
 | Self-hosted bathymetry | Operator-configured name or answering child | Open Topo Data | Check the survey provider’s license and attribution requirements. |
