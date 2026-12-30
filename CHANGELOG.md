@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.2](changelog/0.4.x/0.4.2.md) — 2026-12-29
+
+Route profiles favor submitted waypoints and can report each leg’s climb and descent. Terrain tools show the collection dates of USGS 3DEP rasters when available.
+
 ## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-25
 
 Private bathymetry surveys can now run alongside public Open Topo Data terrain.
