@@ -282,15 +282,14 @@ export class ElevationSampler {
           const id = answer.raster_id;
           if (id !== undefined && Number.isSafeInteger(id) && id > 0) rasters.add(id);
         }
-        const dates = await this.#imageServer.acquisitionDates(rasters, {
+        const metadata = await this.#imageServer.rasterMetadata(rasters, {
           ctx,
           signal,
           budgetMs: remainingMs(),
         });
         for (const { answer } of entries) {
           if (answer?.dataset !== 'usgs_3dep' || answer.raster_id === undefined) continue;
-          const date = dates.get(answer.raster_id);
-          if (date !== undefined) answer.acquisition_date = date;
+          Object.assign(answer, metadata.get(answer.raster_id));
         }
       }
       signal.throwIfAborted();
@@ -426,13 +425,10 @@ function isBudgetExpiry(error: unknown): boolean {
 function toSample({ point, answer }: Entry): Sample {
   if (!answer) return { lat: point.lat, lon: point.lon };
   return {
-    lat: point.lat,
-    lon: point.lon,
+    ...point,
+    ...answer,
     elevation_m: roundTo(answer.elevation_m, 2),
-    dataset: answer.dataset,
     ...(answer.resolution_m !== undefined && { resolution_m: roundTo(answer.resolution_m, 1) }),
-    ...(answer.raster_id !== undefined && { raster_id: answer.raster_id }),
-    ...(answer.acquisition_date !== undefined && { acquisition_date: answer.acquisition_date }),
   };
 }
 

@@ -3,8 +3,14 @@
  * @module services/usgs-epqs/usgs-image-server
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
-import type { ElevationValue, LatLon, ProviderCallOptions } from '@/services/elevation/types.js';
+import type {
+  ElevationValue,
+  LatLon,
+  ProviderCallOptions,
+  RasterMetadata,
+} from '@/services/elevation/types.js';
 import { roundTo } from '@/services/elevation/units.js';
 import { discardBody, readBoundedText, USER_AGENT } from '@/services/shared/http-attempt.js';
 import { readUsgsValue } from './usgs-value.js';
@@ -15,7 +21,7 @@ const SAMPLE_CHUNK_SIZE = 50;
 const SAMPLE_CALL_WINDOW = 2;
 const SAMPLE_PHASE_MS = 10_000;
 const CATALOG_PHASE_MS = 4_000;
-/** Both operations return only requested sample rows or two attributes per raster. */
+const RASTER_FIELDS = 'Name,StartDate,EndDate';
 const MAX_BODY_BYTES = 64 * 1024;
 
 /** Queries the shared USGS ImageServer, with four active requests across calls. */
@@ -51,6 +57,7 @@ export class UsgsImageServer {
               }),
               geometryType: 'esriGeometryMultipoint',
               interpolation: 'RSP_NearestNeighbor',
+              outFields: RASTER_FIELDS,
               returnFirstValueOnly: 'true',
             });
             const response = await this.#request('getSamples', body, signal, deadlineAt);
@@ -77,19 +84,19 @@ export class UsgsImageServer {
     return hits;
   }
 
-  /** Queries the catalog once and returns UTC dates for the requested raster IDs that have them. */
-  async acquisitionDates(
+  /** Queries the catalog once, keeping only unique matches for requested raster IDs. */
+  async rasterMetadata(
     ids: ReadonlySet<number>,
     options: ProviderCallOptions,
-  ): Promise<ReadonlyMap<number, string>> {
-    const dates = new Map<number, string>();
-    if (ids.size === 0 || options.budgetMs <= 0) return dates;
+  ): Promise<ReadonlyMap<number, RasterMetadata>> {
+    const rasters = new Map<number, RasterMetadata>();
+    if (ids.size === 0 || options.budgetMs <= 0) return rasters;
 
     await this.#withinPhase(options, CATALOG_PHASE_MS, async (signal, deadlineAt) => {
       const body = new URLSearchParams({
         f: 'json',
         objectIds: [...ids].join(','),
-        outFields: 'OBJECTID,AcquisitionDate',
+        outFields: `OBJECTID,${RASTER_FIELDS}`,
         returnGeometry: 'false',
       });
       const response = await this.#request('query', body, signal, deadlineAt);
@@ -101,15 +108,14 @@ export class UsgsImageServer {
         const id = attributes.OBJECTID;
         if (typeof id !== 'number' || !ids.has(id)) continue;
         if (seen.has(id)) {
-          dates.delete(id);
+          rasters.delete(id);
           continue;
         }
         seen.add(id);
-        const date = utcDate(attributes.AcquisitionDate);
-        if (date !== undefined) dates.set(id, date);
+        rasters.set(id, readRaster(attributes));
       }
     });
-    return dates;
+    return rasters;
   }
 
   /** Releases queued work at teardown. */
@@ -209,7 +215,9 @@ function batchHits(rows: unknown, batch: readonly LatLon[]): Map<number, Elevati
     )
       continue;
     const result = readUsgsValue(row);
-    if (result.kind === 'hit') hits.set(index, result.value);
+    if (result.kind === 'hit') {
+      hits.set(index, { ...result.value, ...readRaster(asObject(row.attributes)) });
+    }
   }
   return hits;
 }
@@ -221,12 +229,27 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
   return;
 }
 
-function utcDate(value: unknown): string | undefined {
-  if (typeof value !== 'number' || !Number.isInteger(value)) return;
-  const date = new Date(value);
-  const year = date.getUTCFullYear();
-  if (Number.isNaN(year) || year < 0 || year > 9999) return;
-  return date.toISOString().slice(0, 10);
+const calendarDay = z.iso.date();
+
+/** Validate a complete day, then retain only the components the catalog supplied. */
+function collectionDate(raw: string): string | undefined {
+  if (![4, 6, 8].includes(raw.length) || raw.startsWith('0000')) return;
+  const day = `${raw.slice(0, 4)}-${raw.slice(4, 6) || '01'}-${raw.slice(6) || '01'}`;
+  if (!calendarDay.safeParse(day).success) return;
+  return day.slice(0, raw.length === 4 ? 4 : raw.length === 6 ? 7 : 10);
+}
+
+function readRaster(attributes: Record<string, unknown> | undefined): RasterMetadata {
+  if (!attributes) return {};
+  const { Name, StartDate, EndDate } = attributes;
+  const start = Number.isInteger(StartDate) ? collectionDate(String(StartDate)) : undefined;
+  const end = typeof EndDate === 'string' ? collectionDate(EndDate) : undefined;
+  // A shared prefix can overlap, even if only the start specifies a day.
+  return {
+    ...(typeof Name === 'string' && Name.trim() && { raster_name: Name }),
+    ...(start && (!end || start.slice(0, end.length) <= end) && { acquisition_start_date: start }),
+    ...(end && { acquisition_date: end }),
+  };
 }
 
 function isNetworkFailure(error: unknown): boolean {

@@ -27,13 +27,19 @@ export interface LatLon {
   lon: number;
 }
 
+/** Collection dates retain the precision supplied by the 3DEP ImageServer. */
+export interface RasterMetadata {
+  acquisition_date?: string;
+  acquisition_start_date?: string;
+  raster_name?: string;
+}
+
 /**
  * One provider answer. `elevation_m` is the raw upstream value in meters (not
  * rounded); `resolution_m` is omitted where the raster has no single figure
  * (Mapzen) or its unit is unknown.
  */
-export interface ElevationValue {
-  acquisition_date?: string;
+export interface ElevationValue extends RasterMetadata {
   dataset: Dataset;
   elevation_m: number;
   raster_id?: number;
@@ -48,8 +54,7 @@ export type ProviderLookup = { kind: 'hit'; value: ElevationValue } | { kind: 'm
  * rounded to 6 decimals, `elevation_m` to 2, `resolution_m` to 1. A point no
  * queried dataset answered carries only `lat` and `lon`.
  */
-export interface Sample {
-  acquisition_date?: string;
+export interface Sample extends RasterMetadata {
   dataset?: Dataset;
   elevation_m?: number;
   lat: number;

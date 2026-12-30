@@ -36,6 +36,7 @@ import {
   structured,
   useUpstreams,
 } from '../fixtures/tool-harness.js';
+import { imageSampleRow, parseImageSamplePoints } from '../fixtures/usgs-image-server.js';
 
 const START = { lat: 47, lon: -122 };
 const END = { lat: 47.002, lon: -122 };
@@ -143,6 +144,7 @@ describe('input validation', () => {
       path: ROUTE,
       samples: 100,
       include_samples: true,
+      include_rasters: false,
       source: 'auto',
     });
   });
@@ -152,6 +154,7 @@ describe('input validation', () => {
       path: ROUTE,
       samples: 100,
       include_samples: true,
+      include_rasters: false,
       source: 'auto',
     });
   });
@@ -272,7 +275,227 @@ describe('input validation', () => {
   });
 });
 
+describe('waypoints and legs', () => {
+  it.each([{ indices: [] }, { indices: [0, 1, 3, 4] }, { indices: '' }])(
+    'ignores empty and endpoint-only breaks $indices',
+    async ({ indices }) => {
+      const { result } = await runRoute([srtm(100), undefined, srtm(110), srtm(110), srtm(105)], {
+        path: [START, START, { lat: 47.001, lon: -122 }, END, END],
+        leg_breaks: indices,
+      });
+      expect(structured(result)).not.toHaveProperty('legs');
+      expect(structured(result).samples[4].vertex_index).toBe(3);
+    },
+  );
+
+  it('reserves the requested duplicate over an exact ordinary hit and reports variable spacing', async () => {
+    const path = [0, 0.8, 0.8000001, 1, 3].map((lon) => ({ lat: 0, lon }));
+    useUpstreams({ otd: otdByPoint(() => srtm(100)) });
+    const result = await run({ path, samples: 4, leg_breaks: '[2]', source: 'opentopodata' });
+    const out = structured(result);
+    expect(out.legs).toMatchObject([
+      { from_vertex: 0, to_vertex: 1, distance_m: 88956.1 },
+      { from_vertex: 1, to_vertex: 4, distance_m: 244629.2 },
+    ]);
+    expect(out.samples[1].vertex_index).toBe(1);
+    expect(out.notice).toContain('mean interval');
+    expect(out.notice).toContain('raise samples');
+    expect(out.notice).not.toContain('Merged');
+  });
+
+  it('clamps before placing breaks and keeps the finest resolution guidance at maximum path length', async () => {
+    const path = Array.from({ length: 1000 }, (_, i) => ({ lat: i * 0.00001, lon: 10 }));
+    useUpstreams({ otd: otdByPoint(() => srtm(100)) });
+    const result = await run({
+      path,
+      samples: '1000',
+      leg_breaks: [3, 2, 1],
+      source: 'opentopodata',
+    });
+    const out = structured(result);
+    expect(out.samples).toHaveLength(250);
+    expect(out.legs).toHaveLength(2);
+    expect(out.legs[0].to_vertex).toBe(3);
+    expect(out.notice).toContain('Samples clamped from 1000');
+    expect(out.notice).toContain('break indices 1, 2.');
+    expect(out.notice).toContain('mean interval');
+    expect(out.notice).not.toContain('extra samples add no detail');
+  });
+
+  it('reports no coverage even with a sampled break', async () => {
+    const { result } = await runRoute([], {
+      path: [START, { lat: 47.001, lon: -122 }, END],
+      leg_breaks: [1],
+    });
+    expectDeclaredError(getProfileTool, result, 'no_coverage', JsonRpcErrorCode.NotFound);
+  });
+
+  it.each([-1, 1.5, 3])('rejects break %s with the submitted range before I/O', async (index) => {
+    const http = useUpstreams();
+    const result = await run({ path: [START, START, END], leg_breaks: [1, index] });
+    expect(errorOf(result).data).toMatchObject({ reason: 'invalid_arguments' });
+    expect(contentText(result)).toContain('0 to 2');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('samples the submitted summit at the default count', async () => {
+    const path = [
+      { lat: 45.9237, lon: 6.8694 },
+      { lat: 45.8326, lon: 6.8652 },
+      { lat: 45.7969, lon: 6.969 },
+    ];
+    useUpstreams({ otd: otdByPoint((point) => srtm(point.lat === 45.8326 ? 4791 : 1000)) });
+    const result = await run({ path, source: 'opentopodata' });
+    const out = structured(result);
+    expect(out.summary.max_elevation_m).toBe(4791);
+    expect(out.samples).toHaveLength(100);
+    expect(out.samples[53]).toMatchObject({ ...path[1], vertex_index: 1, distance_m: 10135.1 });
+    expect(contentText(result)).toContain('| 54 | 10135.1 | 45.8326, 6.8652 | 4791 |');
+    expect(out).not.toHaveProperty('legs');
+  });
+
+  it.each([true, false])(
+    'keeps missing breaks, measured flats and gaps with include_samples=%s',
+    async (include) => {
+      const { http, result } = await runRoute(
+        [srtm(100), undefined, srtm(110), srtm(110), srtm(105)],
+        {
+          path: ROUTE_LATS.map((latitude) => ({ latitude, lng: -122 })),
+          legBreaks: ['3', '1', '2', '1', '4', '0'],
+          includeSamples: String(include),
+          samples: '5',
+          source: 'open topo data',
+        },
+      );
+      const out = structured(result);
+      expect(out.legs).toStrictEqual([
+        { from_vertex: 0, to_vertex: 1, distance_m: 55.6, missing_samples: 1 },
+        {
+          from_vertex: 1,
+          to_vertex: 2,
+          distance_m: 55.6,
+          missing_samples: 0,
+          ascent_m: 10,
+          descent_m: 0,
+        },
+        {
+          from_vertex: 2,
+          to_vertex: 3,
+          distance_m: 55.6,
+          missing_samples: 0,
+          ascent_m: 0,
+          descent_m: 0,
+        },
+        {
+          from_vertex: 3,
+          to_vertex: 4,
+          distance_m: 55.6,
+          missing_samples: 0,
+          ascent_m: 0,
+          descent_m: 5,
+        },
+      ]);
+      expect(await otdRequests(http)).toEqual([ROUTE_LATS.map((lat) => at(lat, -122))]);
+      const text = contentText(result);
+      expect(text).toContain('| 0 | 1 | 55.6 | 1 | — | — |');
+      expect(text).toContain('| 2 | 3 | 55.6 | 0 | 0 | 0 |');
+      expect(text).toContain('| 3 | 4 | 55.6 | 0 | 0 | 5 |');
+      if (include) {
+        expect(out.samples[1]).toStrictEqual({
+          lat: 47.0005,
+          lon: -122,
+          distance_m: 55.6,
+          vertex_index: 1,
+        });
+        expect(text).toContain('| 2 | 55.6 | 47.0005, -122 | no data | — | no data | — | 1 |');
+      } else expect(out).not.toHaveProperty('samples');
+    },
+  );
+
+  it('resolves duplicate runs and names dropped submitted indices when only endpoints fit', async () => {
+    const { result } = await runRoute([undefined, undefined, undefined, undefined, srtm(30)], {
+      path: [START, START, { lat: 47.001, lon: -122 }, { lat: 47.0010001, lon: -122 }, END, END],
+      leg_breaks: [5, 3, 3, 1],
+      samples: 2,
+    });
+    const out = structured(result);
+    expect(out.legs).toStrictEqual([
+      { from_vertex: 0, to_vertex: 4, distance_m: 222.4, missing_samples: 1 },
+    ]);
+    expect(out.notice).toContain('1 route vertex');
+    expect(out.notice).toContain('elevation_get_points');
+    expect(out.notice).toContain('break indices 3.');
+    expect(contentText(result)).toContain(out.notice);
+  });
+});
+
 describe('success results', () => {
+  it('preserves every sample and grade when short steps share six-decimal lookups', async () => {
+    const http = useUpstreams({ otd: otdByPoint(() => srtm(10)) });
+    const result = await run({
+      path: [
+        { lat: 0, lon: 0 },
+        { lat: 0, lon: 0.0000091 },
+      ],
+      source: 'opentopodata',
+    });
+    const out = structured(result);
+    expect(out.samples).toHaveLength(100);
+    expect(out.samples_with_data).toBe(100);
+    expect((await otdRequests(http)).flat()).toHaveLength(10);
+    expect(out.summary.max_grade_pct).toBe(0);
+    expect(out.sample_interval_m).toBe(0.0102209619205);
+    expect(new Set(out.samples.map((s: { distance_m: number }) => s.distance_m)).size).toBe(100);
+    expect(out.summary.total_distance_m).toBeCloseTo(1.011875, 5);
+    expect(out.samples.at(-1).distance_m).toBe(out.summary.total_distance_m);
+    expect(out.summary.max_grade_distance_m).toBe(0.0102209619205);
+    expect(out.summary.min_grade_distance_m).toBe(0.0102209619205);
+    expect(out.notice).toContain('Samples are 0.0102209619205 m apart');
+    expect(contentText(result)).toContain('| 2 | 0.0102209619205 |');
+    expect(contentText(result)).not.toContain('(0 km)');
+  });
+
+  it('keeps a fine first leg and both extrema in a capped summary-only profile', async () => {
+    const path = [47.00000049, 47.00000053, 47.0000096].map((lat) => ({ lat, lon: -122 }));
+    useUpstreams({
+      otd: otdByPoint(({ lat }) => srtm(lat === 47.000001 ? 15 : lat === 47.000002 ? 5 : 10)),
+    });
+    const result = await run({
+      path,
+      samples: 250,
+      leg_breaks: [1],
+      include_samples: false,
+      source: 'opentopodata',
+    });
+    const out = structured(result);
+    const first = out.legs[0].distance_m;
+    expect(first).toBeCloseTo(0.0044478, 7);
+    expect(out.summary.highest_point.distance_m).toBe(first);
+    expect(out.summary.lowest_point.distance_m).toBeGreaterThan(0.1);
+    expect(out.summary.lowest_point.distance_m).toBeLessThan(0.12);
+    expect(contentText(result)).toContain(`| 0 | 1 | ${first} |`);
+  });
+
+  it('keeps variable gaps below a decimeter distinct even when mean spacing exceeds it', async () => {
+    const path = [0, 0.0000014, 0.000002, 0.000012].map((lon) => ({ lat: 0, lon }));
+    useUpstreams({ otd: otdByPoint(() => srtm(5)) });
+    const out = structured(await run({ path, samples: 13, source: 'opentopodata' }));
+    expect(out.samples[1].distance_m).toBeCloseTo(0.155673, 6);
+    expect(out.samples[2].distance_m).toBeCloseTo(0.22239, 6);
+  });
+
+  it('bridges the missing sample on a route of exact vertex hits', async () => {
+    const { result } = await runRoute([srtm(100), undefined, srtm(110), srtm(110), srtm(105)], {
+      path: ROUTE_LATS.map((lat) => ({ lat, lon: -122 })),
+    });
+    expect(structured(result).summary).toMatchObject({
+      ascent_m: 10,
+      descent_m: 5,
+      max_grade_pct: 9,
+    });
+    expect(structured(result).samples[2]).toMatchObject({ grade_pct: 9, distance_m: 111.2 });
+  });
+
   it('summarizes a route with a gap: ascent, descent, grades, extremes, and provenance', async () => {
     const { result } = await runRoute([srtm(100), undefined, srtm(110), srtm(105), srtm(109)]);
 
@@ -280,6 +503,7 @@ describe('success results', () => {
     const out = structured(result);
     expect(out.samples).toStrictEqual([
       {
+        vertex_index: 0,
         distance_m: 0,
         lat: 47,
         lon: -122,
@@ -307,6 +531,7 @@ describe('success results', () => {
         resolution_m: 30.9,
       },
       {
+        vertex_index: 1,
         distance_m: 222.4,
         lat: 47.002,
         lon: -122,
@@ -1132,7 +1357,7 @@ describe('format()', () => {
     const output = getProfileTool.output.parse(lean);
     const text = textOf(output);
     for (const leaf of leafStrings(output)) expect(text).toContain(leaf);
-    expect(text).toContain('**Sampling:** 4 samples, 55.6 m apart, over 2 route vertices');
+    expect(text).toContain('**Sampling:** 4 samples, mean interval 55.6 m, over 2 route vertices');
     expect(text).toContain('**Coverage:** 3 of 4 samples with data (1 missing)');
     expect(text).not.toContain('| # |');
     expect(text.endsWith('Per-sample rows omitted (include_samples: false).')).toBe(true);
@@ -1143,17 +1368,17 @@ describe('format()', () => {
       .split('\n')
       .filter((line) => /^\| \d+ /.test(line));
     expect(rows).toEqual([
-      '| 1 | 0 | 47, -122 | 100 | — | usgs_3dep | 1 |',
-      '| 2 | 55.6 | 47.0005, -122 | no data | — | no data | — |',
-      '| 3 | 111.2 | 47.001, -122 | -8 | -0.1 | mapzen | varies |',
-      '| 4 | 166.8 | 47.0015, -122 | 90 | 1.8 | srtm30m | 30.9 |',
+      '| 1 | 0 | 47, -122 | 100 | — | usgs_3dep | 1 | — |',
+      '| 2 | 55.6 | 47.0005, -122 | no data | — | no data | — | — |',
+      '| 3 | 111.2 | 47.001, -122 | -8 | -0.1 | mapzen | varies | — |',
+      '| 4 | 166.8 | 47.0015, -122 | 90 | 1.8 | srtm30m | 30.9 | — |',
     ]);
   });
 
   it('heads the table with Dist (m) and prints distance_m as structuredContent carries it', () => {
     const text = textOf(sampleOutput());
     expect(text).toContain(
-      '| # | Dist (m) | Lat, Lon | Elev (m) | Grade (%) | Dataset | Res (m) |',
+      '| # | Dist (m) | Lat, Lon | Elev (m) | Grade (%) | Dataset | Res (m) | Vertex index |',
     );
   });
 
@@ -1245,11 +1470,69 @@ describe('format()', () => {
     expect(rows).toHaveLength(100);
   });
 
+  it('counts repeated positions on a summary-only route with legs, without double-counting breaks', async () => {
+    const http = useUpstreams({
+      imageSamples: async (request) =>
+        Response.json({
+          samples: (await parseImageSamplePoints(request))
+            .map((point, i) =>
+              imageSampleRow(point, i, {
+                value: 10 + i,
+                attributes:
+                  i === 0
+                    ? { Name: 'Seattle', StartDate: 20210401, EndDate: '20210907' }
+                    : { Name: 'Rainier', StartDate: 200709, EndDate: '200810' },
+              }),
+            )
+            .reverse(),
+        }),
+    });
+    const input = {
+      path: [START, END, START],
+      samples: 3,
+      leg_breaks: [1],
+      include_samples: false,
+    };
+    const result = await run({ ...input, include_rasters: true });
+    const out = structured(result);
+    expect(out.legs).toHaveLength(2);
+    expect(out).not.toHaveProperty('samples');
+    expect(out.acquisition_range).toEqual({
+      earliest: '2007-09',
+      latest: '2021-09-07',
+      samples_without_dates: 0,
+    });
+    expect(out.rasters).toEqual([
+      { name: 'Seattle', start_date: '2021-04-01', end_date: '2021-09-07', samples: 2 },
+      { name: 'Rainier', start_date: '2007-09', end_date: '2008-10', samples: 1 },
+    ]);
+    expect(contentText(result)).toContain('Seattle (start 2021-04-01, end 2021-09-07, 2 samples)');
+    const summary = await run(input);
+    expect(structured(summary)).not.toHaveProperty('rasters');
+    expect(contentText(summary)).not.toContain('Rainier');
+    expect(contentText(summary)).toContain('2007-09 to 2021-09-07 (0 samples without end dates)');
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('reports unnamed EPQS-only samples without an empty list or inferred dates', async () => {
+    const http = useUpstreams({
+      imageSamples: () => Response.json({ samples: [] }),
+      epqs: () =>
+        Response.json({ value: 10, rasterId: 12, attributes: { Name: 'ignore', EndDate: '2010' } }),
+    });
+    const result = await run({ path: ROUTE, samples: 2, include_rasters: true });
+    expect(structured(result).acquisition_range).toEqual({ samples_without_dates: 2 });
+    expect(structured(result)).not.toHaveProperty('rasters');
+    expect(contentText(result)).toContain('Raster name unavailable for 2 USGS 3DEP samples.');
+    expect(contentText(result)).not.toContain('ignore');
+    expect(catalogRequestCount(http)).toBe(0);
+  });
+
   describe('upstream text', () => {
     const hostile =
       '6/5/2021\r\n| injected | row |\r\n# Heading\n[link](https://evil.test) <b>x</b>';
 
-    it('never reaches either surface: the profile carries no upstream-authored text', async () => {
+    it('keeps EPQS text off both surfaces and reports unknown dates', async () => {
       useUpstreams({
         epqs: epqsByPoint(() =>
           epqsResponse(epqsHitBody({ acquisitionDate: hostile, resolution: 1 })),
@@ -1260,7 +1543,9 @@ describe('format()', () => {
       const everything = JSON.stringify(result.structuredContent) + contentText(result);
       expect(everything).not.toContain('injected');
       expect(everything).not.toContain('evil.test');
-      expect(everything).not.toContain('acquisition');
+      expect(everything).not.toContain('6/5/2021');
+      expect(structured(result).acquisition_range).toEqual({ samples_without_dates: 3 });
+      expect(contentText(result)).toContain('3 samples without end dates');
     });
 
     it('keeps one table row per sample and no stray lines when upstream text carries line breaks', async () => {

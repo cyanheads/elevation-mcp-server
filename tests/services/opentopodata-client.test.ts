@@ -733,6 +733,19 @@ describe('OpenTopoDataClient 429', () => {
     expect(dataOf(error)).toStrictEqual({ reason: 'opentopodata_rate_limited', retryable: true });
   });
 
+  it.each(['0', 'Sun, 06 Nov 1994 08:49:37 GMT'])(
+    'preserves a zero wait for %s',
+    async (header) => {
+      const { client, http } = setup(() =>
+        otdResponse(OTD_429_BODY, 429, { 'retry-after': header }),
+      );
+      const error = await rejectionWithFakeTimers(client.lookup([SEATTLE], providerOptions()));
+
+      expect(http.calls).toHaveLength(3);
+      expect(dataOf(error)).toMatchObject({ reason: 'opentopodata_rate_limited', retryAfter: 0 });
+    },
+  );
+
   it('keeps a Retry-After of exactly one day', async () => {
     const { client } = setup(() => otdResponse(OTD_429_BODY, 429, { 'retry-after': '86400' }));
     const error = await rejectionWithFakeTimers(client.lookup([SEATTLE], providerOptions()));

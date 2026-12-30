@@ -6,6 +6,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { agree, countOf, inlineText } from '@/mcp-server/tools/shared/format.js';
 import { SourceSchema } from '@/mcp-server/tools/shared/inputs.js';
 import {
@@ -59,12 +60,21 @@ const PointResultSchema = z
       .describe(
         'Approximate ground spacing of the answering raster in meters. Absent on no_data and for mapzen, whose resolution varies by region.',
       ),
-    raster_id: z.number().int().optional().describe('USGS 3DEP raster id (3DEP answers only).'),
+    raster_id: z
+      .number()
+      .int()
+      .optional()
+      .describe('USGS 3DEP catalog row number. It can change or be reassigned.'),
+    raster_name: z.string().optional().describe('USGS 3DEP project or tile label, when available.'),
+    acquisition_start_date: z
+      .string()
+      .optional()
+      .describe('3DEP raster collection start (YYYY, YYYY-MM or YYYY-MM-DD), when available.'),
     acquisition_date: z
       .string()
       .optional()
       .describe(
-        'USGS 3DEP raster catalog acquisition date in UTC (YYYY-MM-DD), when available for a 3DEP answer.',
+        '3DEP raster collection end (YYYY, YYYY-MM or YYYY-MM-DD), when available. Individual locations may have different observation dates.',
       ),
   })
   .describe('Elevation at one input point.');
@@ -182,6 +192,7 @@ export const getPointsTool = tool('elevation_get_points', {
   },
 
   format: (result) => {
+    const names: string[] = [];
     const rows = result.points.map((point, index) => {
       const elevation =
         point.elevation_m === undefined
@@ -195,15 +206,19 @@ export const getPointsTool = tool('elevation_get_points', {
             : 'no data';
       const acquired =
         point.acquisition_date === undefined ? '—' : inlineText(point.acquisition_date);
-      return `| ${index + 1} | ${point.lat}, ${point.lon} | ${point.status} | ${elevation} | ${point.dataset ?? 'no data'} | ${resolution} | ${point.raster_id ?? '—'} | ${acquired} |`;
+      // Names may contain line breaks, which would split a Markdown table row.
+      if (point.raster_name)
+        names.push(`- **Point ${index + 1} raster:** ${escapeMarkdownInline(point.raster_name)}`);
+      return `| ${index + 1} | ${point.lat}, ${point.lon} | ${point.status} | ${elevation} | ${point.dataset ?? 'no data'} | ${resolution} | ${point.raster_id ?? '—'} | ${point.acquisition_start_date ?? '—'} | ${acquired} |`;
     });
     const text = [
       `**${result.points_with_data} of ${result.points.length} points have elevation data** (source: ${result.source_mode})`,
       ...formatProgress(result),
       '',
-      '| # | Lat, Lon | Status | Elevation (m / ft) | Dataset | Resolution (m) | Raster | Acquired |',
-      '|--:|:--|:--|--:|:--|--:|--:|:--|',
+      '| # | Lat, Lon | Status | Elevation (m / ft) | Dataset | Resolution (m) | Raster ID | Collection start | Collection end |',
+      '|--:|:--|:--|--:|:--|--:|--:|:--|:--|',
       ...rows,
+      ...(names.length ? ['', ...names] : []),
     ].join('\n');
     return [{ type: 'text', text }];
   },
@@ -214,15 +229,9 @@ function toPointResult(sample: Sample): PointResult {
     return { lat: sample.lat, lon: sample.lon, status: 'no_data' };
   }
   return {
-    lat: sample.lat,
-    lon: sample.lon,
+    ...sample,
     status: 'ok',
-    elevation_m: sample.elevation_m,
     elevation_ft: metersToFeet(sample.elevation_m),
-    dataset: sample.dataset,
-    ...(sample.resolution_m !== undefined && { resolution_m: sample.resolution_m }),
-    ...(sample.raster_id !== undefined && { raster_id: sample.raster_id }),
-    ...(sample.acquisition_date !== undefined && { acquisition_date: sample.acquisition_date }),
   };
 }
 

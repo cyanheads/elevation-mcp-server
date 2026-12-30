@@ -80,7 +80,11 @@ describe('buildServerInstructions', () => {
     }
     expect(text).toContain('{lat, lon}');
     expect(text).toContain('sea-floor depths');
-    expect(text).toContain('UTC raster catalog dates (YYYY-MM-DD)');
+    expect(text).toContain('leg_breaks');
+    expect(text).toContain('include_rasters');
+    expect(text).toContain('raster collection dates');
+    expect(text).toContain('YYYY, YYYY-MM or YYYY-MM-DD');
+    expect(text).not.toContain('UTC raster catalog dates');
     expect(text).toContain('Computed calls batch 3DEP samples and report spacing.');
     expect(text).toContain('Profile and sightline serve at most 250 samples.');
     expect(text).toContain('window_m');

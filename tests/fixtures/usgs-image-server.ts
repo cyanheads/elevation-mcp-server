@@ -22,17 +22,22 @@ export function catalogRoute(respond: FetchMockResponder): FetchMockRoute {
   return { method: 'POST', match: CATALOG_URL, respond };
 }
 
-/** Produces a catalog response, using the observed numeric date representation. */
-export function catalogResponse(features: readonly { id: number; epoch?: unknown }[]): Response {
-  return Response.json({
-    features: features.map(({ id, epoch }) => ({
-      attributes: { OBJECTID: id, AcquisitionDate: epoch },
-    })),
-  });
+/** Wraps catalog attributes in the ImageServer query envelope. */
+export function catalogResponse(
+  features: readonly {
+    OBJECTID: number;
+    EndDate?: unknown;
+    Name?: unknown;
+    StartDate?: unknown;
+    AcquisitionDate?: unknown;
+  }[],
+): Response {
+  return Response.json({ features: features.map((attributes) => ({ attributes })) });
 }
 
 /** Default test catalog for the raster ID in epqsHitBody(). */
-export const defaultCatalogResponse = () => catalogResponse([{ id: 102575, epoch: 1625788800000 }]);
+export const defaultCatalogResponse = () =>
+  catalogResponse([{ OBJECTID: 102575, EndDate: '20210907' }]);
 
 /** Reads the submitted WGS84 points in input order. */
 export async function parseImageSamplePoints(request: Request): Promise<LatLon[]> {
@@ -45,7 +50,7 @@ export async function parseImageSamplePoints(request: Request): Promise<LatLon[]
 export function imageSampleRow(
   { lat, lon }: LatLon,
   locationId: number,
-  fields: { value: string | number; rasterId?: number; resolution?: number },
+  fields: { value: string | number; rasterId?: number; resolution?: number; attributes?: unknown },
 ) {
   return { location: { x: lon, y: lat }, locationId, ...fields };
 }

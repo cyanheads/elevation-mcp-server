@@ -75,8 +75,13 @@ export function dropConsecutiveDuplicates(path: readonly LatLon[]): LatLon[] {
   return distinctVertices(path).map(({ point }) => point);
 }
 
-function distinctVertices(path: readonly LatLon[]): { point: LatLon; index: number }[] {
-  const kept: { point: LatLon; index: number }[] = [];
+interface Vertex {
+  index: number;
+  point: LatLon;
+}
+
+function distinctVertices(path: readonly LatLon[]): Vertex[] {
+  const kept: Vertex[] = [];
   for (const [index, vertex] of path.entries()) {
     const previous = kept.at(-1)?.point;
     if (
@@ -94,6 +99,7 @@ function distinctVertices(path: readonly LatLon[]): { point: LatLon; index: numb
 /** A resampled location and its cumulative distance in meters from the first vertex. */
 export interface PathSample extends LatLon {
   distance_m: number;
+  vertex_index?: number;
 }
 
 /**
@@ -106,6 +112,11 @@ export type PathResampling =
   | { kind: 'antipodal'; start_index: number; end_index: number; total_distance_m: number }
   | {
       kind: 'ok';
+      /** Sample position → retained submitted index, including the final endpoint when legs are requested. */
+      leg_ends: Map<number, number>;
+      dropped_breaks: number[];
+      skipped_vertices: number;
+      variable_spacing: boolean;
       sample_interval_m: number;
       /** `count` samples in route order; the first is the first vertex, the last the last vertex. */
       samples: PathSample[];
@@ -117,17 +128,21 @@ export type PathResampling =
 export const MIN_PATH_LENGTH_M = 1;
 
 /**
- * Places `count` (≥ 2) evenly spaced samples along a polyline, endpoints
- * included: sample i sits at distance i·L/(count−1) on the great circle of
- * the segment containing it. Intermediate vertices are not forced into the
- * sample set. Distances are unrounded.
+ * Places `count` (≥ 2) samples along a polyline. Start with even spacing,
+ * then move interior samples to vertices within the spacing bounds.
+ * Breaks are validated indices into the original path. Distances are unrounded.
  */
-export function resamplePath(path: readonly LatLon[], count: number): PathResampling {
+export function resamplePath(
+  path: readonly LatLon[],
+  count: number,
+  breaks: readonly number[] = [],
+): PathResampling {
   const retained = distinctVertices(path);
-  const vertices = retained.map(({ point }) => point);
+  const cumulative = [0];
+  let total = 0;
   for (let index = 0; index + 1 < retained.length; index++) {
-    const a = retained[index] as { point: LatLon; index: number };
-    const b = retained[index + 1] as { point: LatLon; index: number };
+    const a = retained[index] as Vertex;
+    const b = retained[index + 1] as Vertex;
     const { sine, cosine } = vectorAngle(toVector(a.point), toVector(b.point));
     if (cosine < 0 && sine <= 1e-12) {
       return {
@@ -137,47 +152,106 @@ export function resamplePath(path: readonly LatLon[], count: number): PathResamp
         total_distance_m: Math.PI * EARTH_RADIUS_M,
       };
     }
+    total += EARTH_RADIUS_M * Math.atan2(sine, cosine);
+    cumulative.push(total);
   }
-  const cumulative = [0];
-  for (let k = 0; k + 1 < vertices.length; k++) {
-    cumulative.push(
-      (cumulative[k] ?? 0) + haversineDistance(vertices[k] as LatLon, vertices[k + 1] as LatLon),
-    );
-  }
-  const total = cumulative.at(-1) ?? 0;
-  const first = vertices[0];
-  const last = vertices.at(-1);
-  if (vertices.length < 2 || total < MIN_PATH_LENGTH_M || !first || !last) {
-    return { kind: 'degenerate', total_distance_m: total, vertices: vertices.length };
+  const first = retained[0];
+  const last = retained.at(-1);
+  if (!first || !last || total < MIN_PATH_LENGTH_M) {
+    return { kind: 'degenerate', total_distance_m: total, vertices: retained.length };
   }
 
   const interval = total / (count - 1);
-  const samples: PathSample[] = [{ lat: first.lat, lon: first.lon, distance_m: 0 }];
+  const samples: PathSample[] = [{ ...first.point, distance_m: 0, vertex_index: first.index }];
   let segment = 0;
   for (let i = 1; i < count - 1; i++) {
     const target = i * interval;
-    while (segment < vertices.length - 2 && (cumulative[segment + 1] ?? total) < target) segment++;
+    while (segment < retained.length - 2 && (cumulative[segment + 1] ?? total) < target) segment++;
     const start = cumulative[segment] ?? 0;
     const length = (cumulative[segment + 1] ?? total) - start;
-    const point =
-      length > 0
-        ? interpolateGreatCircle(
-            vertices[segment] as LatLon,
-            vertices[segment + 1] as LatLon,
-            (target - start) / length,
-          )
-        : (vertices[segment] as LatLon);
-    samples.push({ lat: point.lat, lon: point.lon, distance_m: target });
+    const a = (retained[segment] as Vertex).point;
+    const b = (retained[segment + 1] as Vertex).point;
+    const point = length > 0 ? interpolateGreatCircle(a, b, (target - start) / length) : a;
+    samples.push({ ...point, distance_m: target });
   }
-  samples.push({ lat: last.lat, lon: last.lon, distance_m: total });
+  samples.push({ ...last.point, distance_m: total, vertex_index: last.index });
+
+  const requested = new Set(breaks);
+  const leg_ends = new Map<number, number>();
+  const dropped_breaks: number[] = [];
+  let skipped_vertices = 0;
+  let variable_spacing = false;
+  type Waypoint = { vertex: PathSample & { vertex_index: number }; indices: number[] };
+  const exactBreaks: Waypoint[] = [];
+  const otherBreaks: Waypoint[] = [];
+  const exactVertices: Waypoint[] = [];
+  const otherVertices: Waypoint[] = [];
+  // Vector-angle roundoff scales with Earth radius, accumulation error with route length.
+  const tolerance = 16 * Number.EPSILON * Math.max(EARTH_RADIUS_M, total);
+  for (let k = 1; k < retained.length - 1; k++) {
+    const { point, index } = retained[k] as Vertex;
+    const next = retained[k + 1] as Vertex;
+    const indices: number[] = [];
+    for (let i = index; i < next.index; i++) if (requested.has(i)) indices.push(i);
+    const distance_m = cumulative[k] as number;
+    const exact = Math.abs(distance_m - Math.round(distance_m / interval) * interval) <= tolerance;
+    const waypoint = { vertex: { ...point, distance_m, vertex_index: index }, indices };
+    if (indices.length) (exact ? exactBreaks : otherBreaks).push(waypoint);
+    else (exact ? exactVertices : otherVertices).push(waypoint);
+  }
+  for (const group of [exactBreaks, otherBreaks, exactVertices, otherVertices]) {
+    for (const { vertex, indices } of group) {
+      const slot = waypointSlot(samples, vertex.distance_m, interval, tolerance);
+      if (slot === undefined) {
+        skipped_vertices++;
+        dropped_breaks.push(...indices);
+        continue;
+      }
+      samples[slot] = vertex;
+      if (Math.abs(slot * interval - vertex.distance_m) > tolerance) variable_spacing = true;
+      if (indices.length) leg_ends.set(slot, vertex.vertex_index);
+    }
+  }
+  if (exactBreaks.length || otherBreaks.length) leg_ends.set(count - 1, last.index);
 
   return {
     kind: 'ok',
+    leg_ends,
+    dropped_breaks: dropped_breaks.sort((a, b) => a - b),
+    skipped_vertices,
+    variable_spacing,
     sample_interval_m: interval,
     samples,
     total_distance_m: total,
-    vertices: vertices.length,
+    vertices: retained.length,
   };
+}
+
+/** Only the two slots bracketing the vertex can move without passing a neighbor. */
+function waypointSlot(
+  samples: PathSample[],
+  distance: number,
+  interval: number,
+  tolerance: number,
+) {
+  let left = 0;
+  let right = samples.length - 1;
+  while (right - left > 1) {
+    const mid = Math.floor((left + right) / 2);
+    if ((samples[mid] as PathSample).distance_m < distance) left = mid;
+    else right = mid;
+  }
+  const earlier = distance <= (left + 0.5) * interval + tolerance;
+  const fits = (gap: number) => gap >= interval / 2 - tolerance && gap <= 2 * interval + tolerance;
+  for (const i of earlier ? [left, right] : [right, left]) {
+    if (samples[i]?.vertex_index !== undefined) continue;
+    if (
+      fits(distance - (samples[i - 1] as PathSample).distance_m) &&
+      fits((samples[i + 1] as PathSample).distance_m - distance)
+    )
+      return i;
+  }
+  return;
 }
 
 /** A profile sample as {@link profileStats} reads it. */
@@ -205,6 +279,7 @@ export interface ProfileStats {
   highest_index?: number;
   /** Index of the last sample with data. */
   last_index?: number;
+  legs?: ProfileLeg[];
   /** Index of the first sample holding the minimum elevation. */
   lowest_index?: number;
   /** Index of the sample carrying {@link ProfileStats.max_grade_pct} (first on ties). */
@@ -217,8 +292,21 @@ export interface ProfileStats {
   min_grade_pct?: number;
 }
 
+/** Changes belong to the leg of the later measured sample, even across missing boundaries. */
+interface ProfileLeg {
+  ascent_m?: number;
+  descent_m?: number;
+  distance_m: number;
+  from_vertex: number;
+  missing_samples: number;
+  to_vertex: number;
+}
+
 /** Computes {@link ProfileStats} over samples in route order. */
-export function profileStats(samples: readonly ProfileInput[]): ProfileStats {
+export function profileStats(
+  samples: readonly ProfileInput[],
+  legEnds?: ReadonlyMap<number, number>,
+): ProfileStats {
   const stats: ProfileStats = {
     ascent_m: 0,
     descent_m: 0,
@@ -227,9 +315,16 @@ export function profileStats(samples: readonly ProfileInput[]): ProfileStats {
   let previous: { distance_m: number; elevation_m: number } | undefined;
   let highest = Number.NEGATIVE_INFINITY;
   let lowest = Number.POSITIVE_INFINITY;
-  samples.forEach((sample, index) => {
+  let from = 0;
+  let start = 0;
+  let missing = 0;
+  let changes: { ascent_m: number; descent_m: number } | undefined;
+  function measure(sample: ProfileInput, index: number) {
     const elevation = sample.elevation_m;
-    if (elevation === undefined) return;
+    if (elevation === undefined) {
+      missing++;
+      return;
+    }
     stats.first_index ??= index;
     stats.last_index = index;
     if (elevation > highest) {
@@ -244,8 +339,13 @@ export function profileStats(samples: readonly ProfileInput[]): ProfileStats {
       const deltaElevation = elevation - previous.elevation_m;
       const grade = (100 * deltaElevation) / (sample.distance_m - previous.distance_m);
       stats.grades_pct[index] = grade;
-      if (deltaElevation > 0) stats.ascent_m += deltaElevation;
-      else stats.descent_m -= deltaElevation;
+      const field = deltaElevation > 0 ? 'ascent_m' : 'descent_m';
+      const change = Math.abs(deltaElevation);
+      stats[field] += change;
+      if (legEnds?.size) {
+        changes ??= { ascent_m: 0, descent_m: 0 };
+        changes[field] += change;
+      }
       if (stats.max_grade_pct === undefined || grade > stats.max_grade_pct) {
         stats.max_grade_pct = grade;
         stats.max_grade_index = index;
@@ -256,7 +356,24 @@ export function profileStats(samples: readonly ProfileInput[]): ProfileStats {
       }
     }
     previous = { distance_m: sample.distance_m, elevation_m: elevation };
-  });
+  }
+  for (const [index, sample] of samples.entries()) {
+    measure(sample, index);
+    const to = legEnds?.get(index);
+    if (to === undefined) continue;
+    stats.legs ??= [];
+    stats.legs.push({
+      from_vertex: from,
+      to_vertex: to,
+      distance_m: sample.distance_m - start,
+      missing_samples: missing,
+      ...changes,
+    });
+    from = to;
+    start = sample.distance_m;
+    missing = 0;
+    changes = undefined;
+  }
   return stats;
 }
 

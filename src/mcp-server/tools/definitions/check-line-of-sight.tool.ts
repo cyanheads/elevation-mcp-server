@@ -7,8 +7,13 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { agree, countOf } from '@/mcp-server/tools/shared/format.js';
-import { blankAsUnset, PointSchema, SourceSchema } from '@/mcp-server/tools/shared/inputs.js';
+import { agree, countOf, formatLength, reportMeters } from '@/mcp-server/tools/shared/format.js';
+import {
+  blankAsUnset,
+  includeRastersInput,
+  PointSchema,
+  SourceSchema,
+} from '@/mcp-server/tools/shared/inputs.js';
 import {
   DatasetsUsedSchema,
   formatDatasetsUsed,
@@ -16,6 +21,11 @@ import {
   summarizeProvenance,
   VerticalReferenceSchema,
 } from '@/mcp-server/tools/shared/outputs.js';
+import {
+  formatRasters,
+  rasterFields,
+  summarizeRasters,
+} from '@/mcp-server/tools/shared/raster-summary.js';
 import {
   clampSampleCount,
   MAX_SAMPLES,
@@ -154,6 +164,7 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
     ).describe(
       'Radio frequency in MHz (30–300,000; 5800 for 5.8 GHz). When set, the result adds first Fresnel zone clearance against the 60% free-space bar; pair it with earth_model radio.',
     ),
+    include_rasters: includeRastersInput('elevation_check_line_of_sight'),
     source: SourceSchema,
   }),
   output: z.object({
@@ -257,6 +268,7 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
     samples_with_data: z.number().int().describe('Samples with an elevation, endpoints included.'),
     missing_samples: z.number().int().describe('Samples no queried dataset answered.'),
     datasets_used: DatasetsUsedSchema,
+    ...rasterFields,
     source_mode: z
       .enum(SOURCE_MODES)
       .describe('The source the call used (auto unless the caller chose one).'),
@@ -394,6 +406,8 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       );
     }
     const { partial } = line;
+    const fine = line.sample_interval_m < 0.1;
+    const exactPositions = partial || fine;
     const sampled = await getElevationSampler().sample(line.samples, input.source, ctx, 'computed');
     ctx.enrich({
       attribution: attributionFor(sampled),
@@ -437,13 +451,16 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
               missing_interior: los.missing_interior,
             }),
             input.frequency_mhz,
-            partial,
+            exactPositions,
           );
     const heights = requiredHeights(los, line.total_distance_m, input.frequency_mhz);
     const { datasets_used, resolution_m_range } = summarizeProvenance(sampled);
+    const rasterSummary = summarizeRasters(sampled, input.include_rasters);
     const result = {
+      ...rasterSummary.fields,
       verdict: los.verdict,
-      distance_m: roundTo(line.total_distance_m, 1),
+      // The displayed endpoint must remain a valid window bound.
+      distance_m: fine && !partial ? line.total_distance_m : roundTo(line.total_distance_m, 1),
       ...(input.window_m && { window_m: input.window_m }),
       ...(heights && { required_heights: heights }),
       observer: toEndpointResult(los.observer, input.observer_height_m),
@@ -456,20 +473,17 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
           0,
           'above',
         ),
-        limiting_point: toTerrainPoint(los.limiting, partial),
+        limiting_point: toTerrainPoint(los.limiting, exactPositions),
       }),
       ...(los.first_obstruction && {
-        first_obstruction: toTerrainPoint(los.first_obstruction, partial),
+        first_obstruction: toTerrainPoint(los.first_obstruction, exactPositions),
       }),
       obstructed_samples: los.obstructed_samples,
       ...(fresnel && { fresnel }),
       earth_model: input.earth_model,
       ...(kappa !== undefined && { refraction_coefficient: kappa }),
       ...(radius !== undefined && { effective_earth_radius_m: roundTo(radius, 1) }),
-      sample_interval_m:
-        partial || line.sample_interval_m < 0.1
-          ? Number(line.sample_interval_m.toPrecision(12))
-          : roundTo(line.sample_interval_m, 1),
+      sample_interval_m: reportMeters(line.sample_interval_m, exactPositions),
       samples: sampled.length,
       samples_with_data: sampled.length - los.missing_interior,
       missing_samples: los.missing_interior,
@@ -566,6 +580,7 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
         `${countOf(belowZero, 'USGS 3DEP sample')} ${agree(belowZero, 'lies', 'lie')} below 0 m and ${agree(belowZero, 'is', 'are')} measured as received: bay-floor bathymetry where 3DEP carries it, or land or water below sea level. If the line crosses water, re-call elevation_check_line_of_sight with water_surface_m set to the water level.`,
       );
     }
+    if (rasterSummary.notice) fragments.push(rasterSummary.notice);
     if (fragments.length > 0) ctx.enrich.notice(fragments.join(' '));
 
     return result;
@@ -582,7 +597,7 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       '',
       describeEndpoint('Observer', result.observer),
       describeEndpoint('Target', result.target),
-      `- **Distance:** ${result.distance_m} m (${roundTo(result.distance_m / 1_000, 2)} km)`,
+      `- **Distance:** ${formatLength(result.distance_m)}`,
       result.min_clearance_m === undefined
         ? '- **Minimum clearance:** not measured (no sample between the endpoints has data)'
         : `- **Minimum clearance:** ${result.min_clearance_m} m (${result.min_clearance_ft} ft)`,
@@ -629,6 +644,7 @@ export const checkLineOfSightTool = tool('elevation_check_line_of_sight', {
       }`,
       `- **Sampling:** ${result.samples} samples, ${result.sample_interval_m} m apart${result.window_m ? ' within the window' : ''}; ${result.samples_with_data} with data, ${result.missing_samples} missing`,
       `- **Datasets:** ${formatDatasetsUsed(result.datasets_used)} (source: ${result.source_mode})`,
+      ...formatRasters(result),
     );
     return [{ type: 'text', text: lines.join('\n') }];
   },
@@ -682,7 +698,11 @@ function roundKeepingSide(
 }
 
 /** The output's `fresnel` object: ratio and radius to 2 decimals, the verdict from unrounded ratios. */
-function toFresnelResult(fresnel: FresnelClearance, frequency_mhz: number, partial: boolean) {
+function toFresnelResult(
+  fresnel: FresnelClearance,
+  frequency_mhz: number,
+  exactPositions: boolean,
+) {
   return {
     frequency_mhz,
     verdict: fresnel.verdict,
@@ -694,7 +714,7 @@ function toFresnelResult(fresnel: FresnelClearance, frequency_mhz: number, parti
         'below',
       ),
       limiting_point: {
-        ...toTerrainPoint(fresnel.limiting, partial),
+        ...toTerrainPoint(fresnel.limiting, exactPositions),
         fresnel_radius_m:
           roundTo(fresnel.limiting.fresnel_radius_m, 2) || fresnel.limiting.fresnel_radius_m,
       },
@@ -702,11 +722,11 @@ function toFresnelResult(fresnel: FresnelClearance, frequency_mhz: number, parti
   };
 }
 
-function toTerrainPoint(point: ClearancePoint, partial: boolean): TerrainPoint {
+function toTerrainPoint(point: ClearancePoint, exactPositions: boolean): TerrainPoint {
   return {
     lat: point.lat,
     lon: point.lon,
-    distance_from_observer_m: partial ? point.distance_m : roundTo(point.distance_m, 1),
+    distance_from_observer_m: exactPositions ? point.distance_m : roundTo(point.distance_m, 1),
     terrain_elevation_m: point.terrain_elevation_m,
     surface_elevation_m: point.surface_elevation_m,
     curvature_bulge_m: roundTo(point.curvature_bulge_m, 2),

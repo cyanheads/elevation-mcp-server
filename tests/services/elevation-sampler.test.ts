@@ -217,10 +217,10 @@ describe('ElevationSampler.sample: output shape', () => {
     expect(callsTo('epqs')).toHaveLength(1);
   });
 
-  it('uses a catalog epoch rather than the ambiguous EPQS date text', async () => {
+  it('uses the catalog end date rather than the ambiguous EPQS date text', async () => {
     const { sampler } = harness({ epqs: () => epqsResponse(epqsHitBody()) });
     const samples = await sampler.sample([SEATTLE], 'usgs_3dep', createMockContext());
-    expect(samples[0]?.acquisition_date).toBe('2021-07-09');
+    expect(samples[0]?.acquisition_date).toBe('2021-09-07');
   });
 
   it('takes computed elevations from ImageServer even when EPQS cannot answer', async () => {
@@ -256,7 +256,7 @@ describe('ElevationSampler.sample: output shape', () => {
         dataset: 'usgs_3dep',
         resolution_m: 30.9,
         raster_id: 102575,
-        acquisition_date: '2021-07-09',
+        acquisition_date: '2021-09-07',
       },
     ]);
   });
@@ -337,7 +337,7 @@ describe('ElevationSampler.sample: computed ImageServer phase', () => {
           interpolation: 'RSP_NearestNeighbor',
           returnFirstValueOnly: 'true',
         });
-        expect(fields.has('outFields')).toBe(false);
+        expect(fields.get('outFields')).toBe('Name,StartDate,EndDate');
         expect(JSON.parse(fields.get('geometry')!)).toHaveProperty('spatialReference', {
           wkid: 4326,
         });
@@ -360,6 +360,55 @@ describe('ElevationSampler.sample: computed ImageServer phase', () => {
     expect(samples).toHaveLength(102);
     expect(samples[50]).toMatchObject({ ...points[50], elevation_m: 40.05 });
     expect(samples[101]).toEqual(samples[0]);
+    expect(callsTo('epqs')).toHaveLength(0);
+    expect(callsTo('catalog')).toHaveLength(0);
+  });
+
+  it('matches sparse metadata by offset and preserves partial dates and their overlaps', async () => {
+    const cases = [
+      [20211103, '20220923', '2021-11-03', '2022-09-23'],
+      [20220802, '20230709', '2022-08-02', '2023-07-09'],
+      [20081025, '200810', '2008-10-25', '2008-10'],
+      [200811, '200810', undefined, '2008-10'],
+      [20190529, '20150315', undefined, '2015-03-15'],
+      [20201231, '2020', '2020-12-31', '2020'],
+      [2020, '20200229', '2020', '2020-02-29'],
+      [19000229, '19000229', undefined, undefined],
+      [20000229, '20000229', '2000-02-29', '2000-02-29'],
+      [0, '2012', undefined, '2012'],
+      ['2012', '0000', undefined, undefined],
+      [200701, '202100', '2007-01', undefined],
+      [200713, '200713', undefined, undefined],
+      [20080132, '20080431', undefined, undefined],
+      [200801.5, '2008-01', undefined, undefined],
+      [null, ' 20210907', undefined, undefined],
+      [undefined, undefined, undefined, undefined],
+    ] as const;
+    const points = usgsColumn(cases.length);
+    const { callsTo, sampler } = harness({
+      imageSamples: () =>
+        Response.json({
+          samples: cases
+            .map(([StartDate, EndDate], i) =>
+              imageSampleRow(points[i]!, i, {
+                value: i,
+                attributes:
+                  StartDate === undefined
+                    ? null
+                    : { StartDate, EndDate, Name: i === 0 ? 'Whitney' : 12 },
+              }),
+            )
+            .reverse(),
+        }),
+    });
+    const samples = await sampler.sample(points, 'usgs_3dep', createMockContext(), 'computed');
+    expect(samples[0]?.raster_name).toBe('Whitney');
+    expect(samples[1]).not.toHaveProperty('raster_name');
+    cases.forEach(([, , start, end], i) => {
+      expect(samples[i]?.elevation_m).toBe(i);
+      expect(samples[i]?.acquisition_start_date).toBe(start);
+      expect(samples[i]?.acquisition_date).toBe(end);
+    });
     expect(callsTo('epqs')).toHaveLength(0);
     expect(callsTo('catalog')).toHaveLength(0);
   });
@@ -534,31 +583,37 @@ describe('ElevationSampler.sample: raster dates and ImageServer recovery', () =>
       ),
       catalog: () =>
         catalogResponse([
-          { id: 8857, epoch: 1199923200000 },
-          { id: 12, epoch: 0.5 },
-          { id: 103728, epoch: 1625788800000 },
-          { id: 8, epoch: 0 },
-          { id: 8, epoch: 1 },
-          { id: 9 },
-          { id: 10, epoch: '0' },
-          { id: 11, epoch: 8640000000000001 },
-          { id: 13, epoch: 253402300800000 },
-          { id: -1, epoch: 0 },
+          { OBJECTID: 8857, EndDate: '200810', StartDate: 200709, Name: 'Rainier' },
+          { OBJECTID: 12, EndDate: '20210229' },
+          { OBJECTID: 103728, EndDate: '20210907', StartDate: 20210401, Name: 'Seattle' },
+          { OBJECTID: 8, EndDate: '2000', Name: 'first' },
+          { OBJECTID: 8, EndDate: '2001', Name: 'second' },
+          { OBJECTID: 9, AcquisitionDate: 1625788800000 },
+          { OBJECTID: 10, EndDate: '0' },
+          { OBJECTID: 11, EndDate: 20210907 },
+          { OBJECTID: 13, EndDate: '2008-10' },
+          { OBJECTID: -1, EndDate: '2020' },
         ]),
     });
     const samples = await sampler.sample(points, 'usgs_3dep', createMockContext());
     expect(samples.map(({ acquisition_date }) => acquisition_date)).toEqual([
-      '2021-07-09',
-      '2008-01-10',
-      '2021-07-09',
+      '2021-09-07',
+      '2008-10',
+      '2021-09-07',
       ...Array(9).fill(undefined),
     ]);
+    expect(samples[1]).toMatchObject({ raster_name: 'Rainier', acquisition_start_date: '2007-09' });
+    expect(samples[2]).toMatchObject({
+      raster_name: 'Seattle',
+      acquisition_start_date: '2021-04-01',
+    });
+    expect(samples[3]).not.toHaveProperty('raster_name');
     const [catalog] = callsTo('catalog');
     expect(callsTo('catalog')).toHaveLength(1);
     expect(Object.fromEntries(new URLSearchParams(await catalog!.request.text()))).toEqual({
       f: 'json',
       objectIds: '103728,8857,8,9,10,11,12,13,14',
-      outFields: 'OBJECTID,AcquisitionDate',
+      outFields: 'OBJECTID,Name,StartDate,EndDate',
       returnGeometry: 'false',
     });
     expect(samples.every(({ elevation_m }) => elevation_m === 52.38)).toBe(true);

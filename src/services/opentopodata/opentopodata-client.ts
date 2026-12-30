@@ -531,20 +531,6 @@ function unexpectedStatus(status: number, message: string): McpError {
 }
 
 /**
- * A `Retry-After` header value in whole seconds: delta-seconds as given, an
- * HTTP-date as the seconds left until it (0 once past). Anything else, and any
- * value over a day (a digit run long enough to parse as `Infinity` included),
- * is undefined.
- */
-function retryAfterSeconds(value: unknown): number | undefined {
-  if (typeof value !== 'string') return;
-  const seconds = /^\d+$/.test(value)
-    ? Number(value)
-    : Math.max(0, Math.ceil((Date.parse(value) - Date.now()) / 1_000));
-  return seconds <= MAX_RETRY_AFTER_S ? seconds : undefined;
-}
-
-/**
  * Maps the error that ended the retry ladder. Cancellation, the retry deadline,
  * a request-pacer shed, and errors already carrying their final reason (config
  * rejection, daily limit, the built-wrongly 400) pass through; a 429 becomes
@@ -567,13 +553,13 @@ function toOpenTopoDataError(error: unknown, signal: AbortSignal): unknown {
     }
     if (error.code === JsonRpcErrorCode.InternalError && error.data?.status === 400) return error;
     if (error.code === JsonRpcErrorCode.RateLimited) {
-      const retryAfter = retryAfterSeconds(error.data?.retryAfter);
+      const retryAfter = error.data?.retryAfter;
       return rateLimited(
         `${SERVICE} rate-limited this server's requests (HTTP 429) for longer than this call's retries could wait.`,
         {
           reason: 'opentopodata_rate_limited',
           retryable: true,
-          ...(retryAfter !== undefined && { retryAfter }),
+          ...(typeof retryAfter === 'number' && retryAfter <= MAX_RETRY_AFTER_S && { retryAfter }),
         },
         { cause: error },
       );

@@ -1,16 +1,22 @@
 /**
- * @fileoverview `elevation_get_profile`: resamples a route at evenly spaced
- * points, samples terrain at each, and summarizes distance, ascent, descent,
- * elevation range, and grades.
+ * @fileoverview `elevation_get_profile`: samples terrain along a route and
+ * summarizes distance, ascent, descent, elevation range, grades, and optional legs.
  * @module mcp-server/tools/definitions/get-profile
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { agree, countOf, signed } from '@/mcp-server/tools/shared/format.js';
+import {
+  agree,
+  countOf,
+  formatLength,
+  reportMeters,
+  signed,
+} from '@/mcp-server/tools/shared/format.js';
 import {
   blankAsUnset,
   boundedArray,
+  includeRastersInput,
   PointSchema,
   SourceSchema,
 } from '@/mcp-server/tools/shared/inputs.js';
@@ -24,13 +30,23 @@ import {
   VerticalReferenceSchema,
 } from '@/mcp-server/tools/shared/outputs.js';
 import {
+  formatRasters,
+  rasterFields,
+  summarizeRasters,
+} from '@/mcp-server/tools/shared/raster-summary.js';
+import {
   clampSampleCount,
   MAX_SAMPLES,
   sampleCountInput,
 } from '@/mcp-server/tools/shared/sample-count.js';
 import { attributionFor, verticalReferenceFor } from '@/services/elevation/attribution.js';
 import { getElevationSampler } from '@/services/elevation/elevation-sampler.js';
-import { profileStats, resamplePath } from '@/services/elevation/geometry.js';
+import {
+  type PathResampling,
+  type PathSample,
+  profileStats,
+  resamplePath,
+} from '@/services/elevation/geometry.js';
 import {
   DATASETS,
   type Sample,
@@ -41,6 +57,13 @@ import { metersToFeet, roundTo } from '@/services/elevation/units.js';
 
 const ProfileSampleSchema = z
   .object({
+    vertex_index: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        'Zero-based path index when this sample is a vertex. Consecutive duplicates use the first index.',
+      ),
     distance_m: z
       .number()
       .describe('Cumulative distance along the route from the first vertex, meters.'),
@@ -81,42 +104,93 @@ const RoutePointSchema = z
 type ProfileSample = z.infer<typeof ProfileSampleSchema>;
 
 /** A sampled location with its distance along the route. */
-type LocatedSample = Sample & { distance_m: number };
+type LocatedSample = Sample & PathSample;
 
 /** Narrows a located sample to one with an elevation. */
 const withElevation = (sample: LocatedSample | undefined) =>
   sample?.elevation_m === undefined ? undefined : { ...sample, elevation_m: sample.elevation_m };
 
-const toRoutePoint = (sample: LocatedSample & { elevation_m: number }) => ({
-  lat: sample.lat,
-  lon: sample.lon,
-  distance_m: roundTo(sample.distance_m, 1),
-  elevation_m: sample.elevation_m,
-});
-
 export const getProfileTool = tool('elevation_get_profile', {
   title: 'Get Route Elevation Profile',
   description:
-    "Sample terrain elevation at evenly spaced points along a route (a polyline of 2–1,000 vertices) and summarize it. Returns total distance, cumulative ascent and descent, start, end, minimum, and maximum elevation, and the steepest climb and descent grades, plus the per-sample profile with each sample's dataset unless include_samples is false. Ascent and descent are summed between samples, so they depend on the sample spacing reported in the result: denser sampling captures more small climbs, down to the source's resolution. Over open water, Mapzen samples are sea-floor depths.",
+    "Sample terrain along a route of 2–1,000 vertices. Returns distance, cumulative ascent and descent, start, end, minimum and maximum elevation, extreme grades and each sample's dataset unless include_samples is false. Use leg_breaks for totals between waypoints. Sampling favors route vertices while keeping gaps within half to twice the mean interval. Denser sampling captures more small climbs down to the source's resolution. Over open water, Mapzen samples are sea-floor depths.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   auth: ['tool:elevation_get_profile:read'],
-  input: z.object({
-    path: boundedArray(PointSchema, 2, 1_000).describe(
-      'Route vertices in travel order, 2–1,000 {lat, lon} objects in decimal degrees (WGS84). Consecutive duplicate vertices are ignored. Antipodal retained segments require an intermediate waypoint, even with endpoint-only sampling; errors identify zero-based submitted vertex indices.',
-    ),
-    samples: sampleCountInput(2, 'elevation_get_profile').describe(
-      'Number of evenly spaced samples along the route, endpoints included (2–250, default 100). More samples catch more relief and take longer; spacing finer than the source resolution adds no detail. For a large count where only the summary matters, set include_samples to false.',
-    ),
-    include_samples: blankAsUnset(z.boolean().default(true), {
-      kind: 'boolean',
-      tool: 'elevation_get_profile',
-      field: 'include_samples',
-    }).describe(
-      'Return the per-sample profile (default true). false omits samples and the sample table; the summary, spacing, coverage counts, datasets, notices, and attribution are unchanged, still computed from every sample.',
-    ),
-    source: SourceSchema,
-  }),
+  input: z
+    .object({
+      path: boundedArray(PointSchema, 2, 1_000).describe(
+        'Route vertices in travel order, 2–1,000 {lat, lon} objects in decimal degrees (WGS84). Consecutive duplicate vertices are ignored. Antipodal retained segments require an intermediate waypoint, even with endpoint-only sampling; errors identify zero-based submitted vertex indices.',
+      ),
+      samples: sampleCountInput(2, 'elevation_get_profile').describe(
+        'Number of samples along the route, endpoints included (2–250, default 100). More samples catch more relief and take longer. For a large count where only the summary matters, set include_samples to false.',
+      ),
+      leg_breaks: blankAsUnset(
+        z
+          .array(
+            z.number().meta({ type: 'integer', minimum: 0 }).describe('Zero-based path index.'),
+          )
+          .optional(),
+      ).describe(
+        'Optional path indices to prioritize and split the route into legs, in travel order. Endpoints and repeated breaks are ignored. Unsampled breaks merge adjacent legs.',
+      ),
+      include_samples: blankAsUnset(z.boolean().default(true), {
+        kind: 'boolean',
+        tool: 'elevation_get_profile',
+        field: 'include_samples',
+      }).describe(
+        'Return the per-sample profile (default true). false omits samples and the sample table; the summary, spacing, coverage counts, datasets, notices, and attribution are unchanged, still computed from every sample.',
+      ),
+      include_rasters: includeRastersInput('elevation_get_profile'),
+      source: SourceSchema,
+    })
+    .superRefine(({ path, leg_breaks }, ctx) => {
+      const invalid = leg_breaks?.findIndex(
+        (i) => !Number.isInteger(i) || i < 0 || i >= path.length,
+      );
+      if (invalid !== undefined && invalid >= 0)
+        ctx.addIssue({
+          code: 'custom',
+          path: ['leg_breaks', invalid],
+          message: `Use integer indices from 0 to ${path.length - 1} in the submitted path.`,
+        });
+    }),
   output: z.object({
+    legs: z
+      .array(
+        z
+          .object({
+            from_vertex: z
+              .number()
+              .int()
+              .describe('Zero-based submitted path index at the start of this leg.'),
+            to_vertex: z
+              .number()
+              .int()
+              .describe('Zero-based submitted path index at the end of this leg.'),
+            distance_m: z.number().describe('Length along the route, meters.'),
+            missing_samples: z
+              .number()
+              .int()
+              .describe('Samples without data. Shared boundaries count toward the ending leg.'),
+            ascent_m: z
+              .number()
+              .optional()
+              .describe('Climb in meters. Absent without a measured pair ending in this leg.'),
+            descent_m: z
+              .number()
+              .optional()
+              .describe(
+                'Drop in meters, reported positive. Absent without a measured pair ending in this leg.',
+              ),
+          })
+          .describe(
+            'One route leg. Each elevation change counts where the later sample falls, even across gaps.',
+          ),
+      )
+      .optional()
+      .describe(
+        'Legs in travel order when at least one interior break was requested, even with include_samples false.',
+      ),
     samples: z
       .array(ProfileSampleSchema)
       .optional()
@@ -171,11 +245,12 @@ export const getProfileTool = tool('elevation_get_profile', {
       .describe('Route statistics over the samples with data, bridging samples without data.'),
     sample_interval_m: z
       .number()
-      .describe('Distance between consecutive samples, meters: route length / (samples − 1).'),
+      .describe('Mean interval in meters, route length / (samples − 1). Individual gaps can vary.'),
     vertices: z.number().int().describe('Route vertices after dropping consecutive duplicates.'),
     samples_with_data: z.number().int().describe('Samples with an elevation.'),
     missing_samples: z.number().int().describe('Samples no queried dataset answered.'),
     datasets_used: DatasetsUsedSchema,
+    ...rasterFields,
     resolution_m_range: ResolutionRangeSchema.optional(),
     source_mode: z
       .enum(SOURCE_MODES)
@@ -187,7 +262,7 @@ export const getProfileTool = tool('elevation_get_profile', {
       .string()
       .optional()
       .describe(
-        'Guidance on clamped counts, samples without data, routes crossing the USGS 3DEP coverage edge, Mapzen sea-floor values, and sample spacing against the source resolution.',
+        'Guidance on clamped counts, skipped vertices, merged legs, samples without data, routes crossing the USGS 3DEP coverage edge, Mapzen sea-floor values, and sample spacing against the source resolution.',
       ),
     attribution: z
       .string()
@@ -283,7 +358,7 @@ export const getProfileTool = tool('elevation_get_profile', {
       'elevation_get_profile',
       ctx,
     );
-    const route = resamplePath(input.path, count);
+    const route = resamplePath(input.path, count, input.leg_breaks);
     if (route.kind === 'antipodal') {
       throw ctx.fail(
         'antipodal_path',
@@ -310,11 +385,15 @@ export const getProfileTool = tool('elevation_get_profile', {
       vertical_reference: verticalReferenceFor(sampled, getElevationSampler().publicOpenTopoData),
     });
 
-    const located: LocatedSample[] = sampled.map((sample, index) => ({
-      ...sample,
-      distance_m: route.samples[index]?.distance_m ?? 0,
-    }));
-    const stats = profileStats(located);
+    // A waypoint can bring two samples closer than the mean interval.
+    let fine = route.sample_interval_m < 0.1;
+    const located: LocatedSample[] = route.samples.map((sample, index) => {
+      const previous = route.samples[index - 1];
+      if (route.variable_spacing && previous && sample.distance_m - previous.distance_m < 0.1)
+        fine = true;
+      return { ...sample, ...sampled[index] };
+    });
+    const stats = profileStats(located, route.leg_ends);
     const at = (index: number | undefined) =>
       index === undefined ? undefined : withElevation(located[index]);
     const first = at(stats.first_index);
@@ -328,10 +407,18 @@ export const getProfileTool = tool('elevation_get_profile', {
       );
     }
 
+    const distance = (meters: number) => reportMeters(meters, fine);
+    const toRoutePoint = (sample: LocatedSample & { elevation_m: number }) => ({
+      lat: sample.lat,
+      lon: sample.lon,
+      distance_m: distance(sample.distance_m),
+      elevation_m: sample.elevation_m,
+    });
     const samples = located.map((sample, index): ProfileSample => {
       const grade = stats.grades_pct[index];
       return {
-        distance_m: roundTo(sample.distance_m, 1),
+        ...(sample.vertex_index !== undefined && { vertex_index: sample.vertex_index }),
+        distance_m: distance(sample.distance_m),
         lat: sample.lat,
         lon: sample.lon,
         ...(sample.elevation_m !== undefined && { elevation_m: sample.elevation_m }),
@@ -345,10 +432,20 @@ export const getProfileTool = tool('elevation_get_profile', {
     const samplesWithData = samples.filter((sample) => sample.elevation_m !== undefined).length;
     const provenance = summarizeProvenance(sampled);
 
+    const rasterSummary = summarizeRasters(sampled, input.include_rasters);
     const result = {
+      ...rasterSummary.fields,
       ...(input.include_samples && { samples }),
+      ...(stats.legs && {
+        legs: stats.legs.map((leg) => ({
+          ...leg,
+          distance_m: distance(leg.distance_m),
+          ...(leg.ascent_m !== undefined && { ascent_m: roundTo(leg.ascent_m, 2) }),
+          ...(leg.descent_m !== undefined && { descent_m: roundTo(leg.descent_m, 2) }),
+        })),
+      }),
       summary: {
-        total_distance_m: roundTo(route.total_distance_m, 1),
+        total_distance_m: distance(route.total_distance_m),
         start_elevation_m: first.elevation_m,
         end_elevation_m: last.elevation_m,
         net_change_m: roundTo(last.elevation_m - first.elevation_m, 2),
@@ -362,16 +459,18 @@ export const getProfileTool = tool('elevation_get_profile', {
         max_elevation_ft: metersToFeet(highest.elevation_m),
         highest_point: toRoutePoint(highest),
         lowest_point: toRoutePoint(lowest),
-        ...(stats.max_grade_pct !== undefined && {
-          max_grade_pct: roundTo(stats.max_grade_pct, 1),
-          max_grade_distance_m: roundTo(located[stats.max_grade_index ?? 0]?.distance_m ?? 0, 1),
-        }),
-        ...(stats.min_grade_pct !== undefined && {
-          min_grade_pct: roundTo(stats.min_grade_pct, 1),
-          min_grade_distance_m: roundTo(located[stats.min_grade_index ?? 0]?.distance_m ?? 0, 1),
-        }),
+        ...(stats.max_grade_index !== undefined &&
+          stats.max_grade_pct !== undefined && {
+            max_grade_pct: roundTo(stats.max_grade_pct, 1),
+            max_grade_distance_m: (samples[stats.max_grade_index] as ProfileSample).distance_m,
+          }),
+        ...(stats.min_grade_index !== undefined &&
+          stats.min_grade_pct !== undefined && {
+            min_grade_pct: roundTo(stats.min_grade_pct, 1),
+            min_grade_distance_m: (samples[stats.min_grade_index] as ProfileSample).distance_m,
+          }),
       },
-      sample_interval_m: roundTo(route.sample_interval_m, 1),
+      sample_interval_m: distance(route.sample_interval_m),
       vertices: route.vertices,
       samples_with_data: samplesWithData,
       missing_samples: samples.length - samplesWithData,
@@ -379,7 +478,7 @@ export const getProfileTool = tool('elevation_get_profile', {
       source_mode: input.source,
     };
 
-    const notice = buildNotice(result, samples, clampNotice);
+    const notice = buildNotice(result, samples, route, clampNotice, rasterSummary.notice);
     if (notice) ctx.enrich.notice(notice);
     return result;
   },
@@ -395,10 +494,23 @@ export const getProfileTool = tool('elevation_get_profile', {
     const describePoint = (point: z.infer<typeof RoutePointSchema>) =>
       `${point.elevation_m} m at ${point.distance_m} m along the route (${point.lat}, ${point.lon})`;
 
+    const legs = result.legs
+      ? [
+          '### Legs (zero-based path indices)',
+          '',
+          '| From | To | Dist (m) | Missing | Ascent (m) | Descent (m) |',
+          '|--:|--:|--:|--:|--:|--:|',
+          ...result.legs.map(
+            (leg) =>
+              `| ${leg.from_vertex} | ${leg.to_vertex} | ${leg.distance_m} | ${leg.missing_samples} | ${leg.ascent_m ?? '—'} | ${leg.descent_m ?? '—'} |`,
+          ),
+          '',
+        ]
+      : [];
     const table = result.samples
       ? [
-          '| # | Dist (m) | Lat, Lon | Elev (m) | Grade (%) | Dataset | Res (m) |',
-          '|--:|--:|:--|--:|--:|:--|--:|',
+          '| # | Dist (m) | Lat, Lon | Elev (m) | Grade (%) | Dataset | Res (m) | Vertex index |',
+          '|--:|--:|:--|--:|--:|:--|--:|--:|',
           ...result.samples.map((sample, index) => {
             const resolution =
               sample.resolution_m !== undefined
@@ -406,13 +518,13 @@ export const getProfileTool = tool('elevation_get_profile', {
                 : sample.dataset === 'mapzen'
                   ? 'varies'
                   : '—';
-            return `| ${index + 1} | ${sample.distance_m} | ${sample.lat}, ${sample.lon} | ${sample.elevation_m ?? 'no data'} | ${sample.grade_pct ?? '—'} | ${sample.dataset ?? 'no data'} | ${resolution} |`;
+            return `| ${index + 1} | ${sample.distance_m} | ${sample.lat}, ${sample.lon} | ${sample.elevation_m ?? 'no data'} | ${sample.grade_pct ?? '—'} | ${sample.dataset ?? 'no data'} | ${resolution} | ${sample.vertex_index ?? '—'} |`;
           }),
         ]
       : ['Per-sample rows omitted (include_samples: false).'];
     const sampleCount = result.samples_with_data + result.missing_samples;
     const text = [
-      `## Route profile: ${summary.total_distance_m} m (${roundTo(summary.total_distance_m / 1_000, 2)} km)`,
+      `## Route profile: ${formatLength(summary.total_distance_m)}`,
       '',
       `- **Ascent / descent:** ${summary.ascent_m} m / ${summary.descent_m} m (${summary.ascent_ft} ft / ${summary.descent_ft} ft)`,
       `- **Start → end:** ${summary.start_elevation_m} m → ${summary.end_elevation_m} m (net ${signed(summary.net_change_m)} m)`,
@@ -420,10 +532,12 @@ export const getProfileTool = tool('elevation_get_profile', {
       `- **Highest point:** ${describePoint(summary.highest_point)}`,
       `- **Lowest point:** ${describePoint(summary.lowest_point)}`,
       `- **Grades:** ${grades}`,
-      `- **Sampling:** ${sampleCount} samples, ${result.sample_interval_m} m apart, over ${result.vertices} route vertices`,
+      `- **Sampling:** ${sampleCount} samples, mean interval ${result.sample_interval_m} m, over ${result.vertices} route vertices`,
       `- **Coverage:** ${result.samples_with_data} of ${sampleCount} samples with data (${result.missing_samples} missing)`,
       `- **Datasets:** ${formatDatasetsUsed(result.datasets_used)}; resolution ${formatResolutionRange(result.resolution_m_range)} (source: ${result.source_mode})`,
+      ...formatRasters(result),
       '',
+      ...legs,
       ...table,
     ].join('\n');
     return [{ type: 'text', text }];
@@ -445,9 +559,19 @@ interface NoticeInput {
 function buildNotice(
   result: NoticeInput,
   samples: readonly ProfileSample[],
+  route: Extract<PathResampling, { kind: 'ok' }>,
   clampNotice: string | undefined,
+  rasterNotice: string | undefined,
 ): string | undefined {
   const fragments: string[] = clampNotice ? [clampNotice] : [];
+  if (route.skipped_vertices)
+    fragments.push(
+      `Skipped ${countOf(route.skipped_vertices, 'route vertex', 'route vertices')} to maintain sample spacing. Use elevation_get_points for spot heights.`,
+    );
+  if (route.dropped_breaks.length)
+    fragments.push(
+      `Merged legs across unsampled break indices ${route.dropped_breaks.join(', ')}.`,
+    );
   const total = samples.length;
   const missing = result.missing_samples;
   if (missing > 0) {
@@ -477,11 +601,15 @@ function buildNotice(
   const interval = result.sample_interval_m;
   if (range && interval < range.min_m) {
     fragments.push(
-      `Samples are ${interval} m apart, closer than the ${range.min_m} m source resolution, so extra samples add no detail; re-call elevation_get_profile with fewer samples for a faster result.`,
+      route.variable_spacing
+        ? `The mean interval of ${interval} m is finer than the ${range.min_m} m source resolution. Individual gaps vary. For a faster result, re-call elevation_get_profile with fewer samples.`
+        : `Samples are ${interval} m apart, closer than the ${range.min_m} m source resolution, so extra samples add no detail; re-call elevation_get_profile with fewer samples for a faster result.`,
     );
   }
   if (range && interval > 20 * range.min_m && interval > 30) {
-    const spacing = `Samples are ${interval} m apart against a ${range.min_m} m source`;
+    const spacing = route.variable_spacing
+      ? `The mean interval is ${interval} m against a ${range.min_m} m source`
+      : `Samples are ${interval} m apart against a ${range.min_m} m source`;
     fragments.push(
       total < MAX_SAMPLES
         ? `${spacing}; raise samples (up to ${MAX_SAMPLES}) or split the route to capture more relief.`
@@ -490,5 +618,6 @@ function buildNotice(
   } else if (clampNotice) {
     fragments.push('For more samples, split the route into shorter calls.');
   }
+  if (rasterNotice) fragments.push(rasterNotice);
   return fragments.length > 0 ? fragments.join(' ') : undefined;
 }

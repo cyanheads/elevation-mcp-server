@@ -38,6 +38,7 @@ import {
   structured,
   useUpstreams,
 } from '../fixtures/tool-harness.js';
+import { imageSampleRow, parseImageSamplePoints } from '../fixtures/usgs-image-server.js';
 
 /** Longitude of the point `meters` east of (0, 0) on the equator, at the sampler's 6-decimal precision. */
 const lonAt = (meters: number) => roundTo(meters / METERS_PER_DEGREE, 6);
@@ -232,6 +233,7 @@ describe('input validation', () => {
       target_height_m: 0,
       earth_model: 'optical',
       samples: 100,
+      include_rasters: false,
       source: 'auto',
     });
   });
@@ -244,6 +246,7 @@ describe('input validation', () => {
         target_height_m: '',
         earth_model: '',
         samples: '',
+        include_rasters: '',
         source: '',
       }).data,
     ).toEqual({
@@ -252,6 +255,7 @@ describe('input validation', () => {
       target_height_m: 0,
       earth_model: 'optical',
       samples: 100,
+      include_rasters: false,
       source: 'auto',
     });
   });
@@ -415,6 +419,24 @@ describe('input validation', () => {
 
 describe('distance windows and required heights', () => {
   const flat = { earth_model: 'flat', observer_height_m: 0, samples: 5 };
+
+  it('keeps interior obstructions on a fine full link and accepts its end as a window bound', async () => {
+    useUpstreams({ otd: otdByPoint(() => srtm(10)) });
+    const input = equator(1.012, { ...flat, samples: 100, frequency_mhz: 2400 });
+    const result = await run(input);
+    const out = structured(result);
+    expect(out.obstructed_samples).toBe(98);
+    const window_m = { start_m: 0, end_m: out.distance_m };
+    expect(structured(await run({ ...input, window_m }))).toEqual({ ...out, window_m });
+    expect(out.distance_m).toBeCloseTo(1.012, 10);
+    expect(out.first_obstruction.distance_from_observer_m).toBeCloseTo(1.012 / 99, 10);
+    expect(out.limiting_point.distance_from_observer_m).toBeCloseTo(1.012 / 99, 10);
+    expect(out.fresnel.limiting_point.distance_from_observer_m).toBeCloseTo(1.012 / 99, 10);
+    expect(contentText(result)).toContain(
+      `at ${out.first_obstruction.distance_from_observer_m} m from the observer`,
+    );
+    expect(contentText(result)).not.toContain('(0 km)');
+  });
   // Exact 100 m for strict contact and inclusive Fresnel equality.
   const target = { lat: 0, lon: 0.000899320363724538 };
 
@@ -2011,6 +2033,41 @@ describe('notices', () => {
 });
 
 describe('source modes', () => {
+  it('counts both endpoints outside the window and undated EPQS fallback inside it', async () => {
+    const http = useUpstreams({
+      imageSamples: async (request) => {
+        const points = await parseImageSamplePoints(request);
+        return Response.json({
+          samples: [3, 0].map((i) =>
+            imageSampleRow(points[i]!, i, {
+              value: 20,
+              attributes: { Name: 'Tile', StartDate: 200709, EndDate: '200810' },
+            }),
+          ),
+        });
+      },
+      epqs: () => epqsResponse(epqsHitBody({ value: '20' })),
+    });
+    const result = await run({
+      ...NA_LINE,
+      samples: 4,
+      window_m: { start_m: 20, end_m: 80 },
+      include_rasters: true,
+    });
+    expect(structured(result).acquisition_range).toEqual({
+      earliest: '2007-09',
+      latest: '2008-10',
+      samples_without_dates: 2,
+    });
+    expect(structured(result).rasters).toEqual([
+      { name: 'Tile', start_date: '2007-09', end_date: '2008-10', samples: 2 },
+    ]);
+    expect(contentText(result)).toContain('Tile (start 2007-09, end 2008-10, 2 samples)');
+    expect(contentText(result)).toContain('Raster name unavailable for 2 USGS 3DEP samples.');
+    expect(epqsRequestCount(http)).toBe(2);
+    expect(catalogRequestCount(http)).toBe(0);
+  });
+
   it('usgs_3dep sends nothing to Open Topo Data', async () => {
     const http = useUpstreams({
       epqs: epqsByPoint(() => epqsResponse(epqsHitBody({ value: '20', resolution: 1 }))),
@@ -2026,7 +2083,15 @@ describe('source modes', () => {
 
   it('opentopodata sends nothing to 3DEP', async () => {
     const http = useUpstreams({ otd: otdByPoint(() => srtm(20)) });
-    const result = await run({ ...NA_LINE, samples: 3, source: 'Open Topo Data' });
+    const result = await run({
+      ...NA_LINE,
+      samples: 3,
+      source: 'Open Topo Data',
+      include_rasters: true,
+    });
+    expect(structured(result)).not.toHaveProperty('acquisition_range');
+    expect(structured(result)).not.toHaveProperty('rasters');
+    expect(contentText(result)).not.toContain('3DEP raster');
     expect(structured(result).source_mode).toBe('opentopodata');
     expect(epqsRequestCount(http)).toBe(0);
   });
@@ -2235,7 +2300,7 @@ describe('format()', () => {
     const hostile =
       '6/5/2021\r\n| injected | row |\r\n# Heading\n[link](https://evil.test) <b>x</b>';
 
-    it('never reaches either surface: the result carries no upstream-authored text', async () => {
+    it('keeps EPQS text off both surfaces and reports unknown dates', async () => {
       useUpstreams({
         epqs: epqsByPoint(() =>
           epqsResponse(epqsHitBody({ acquisitionDate: hostile, resolution: 1 })),
@@ -2246,7 +2311,9 @@ describe('format()', () => {
       const everything = JSON.stringify(result.structuredContent) + contentText(result);
       expect(everything).not.toContain('injected');
       expect(everything).not.toContain('evil.test');
-      expect(everything).not.toContain('acquisition');
+      expect(everything).not.toContain('6/5/2021');
+      expect(structured(result).acquisition_range).toEqual({ samples_without_dates: 3 });
+      expect(contentText(result)).toContain('3 samples without end dates');
     });
 
     it('keeps the verdict heading on one line and one line per field when upstream text carries line breaks', async () => {

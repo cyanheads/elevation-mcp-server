@@ -185,6 +185,18 @@ describe('dropConsecutiveDuplicates', () => {
 });
 
 describe('resamplePath', () => {
+  it('keeps endpoint-only positions on a route that revisits its start', () => {
+    const result = resamplePath([SPACE_NEEDLE, MOUNT_RAINIER, SPACE_NEEDLE], 2);
+    if (result.kind !== 'ok') throw new Error('expected a round trip');
+    expect(result.samples).toMatchObject([
+      { ...SPACE_NEEDLE, distance_m: 0 },
+      {
+        ...SPACE_NEEDLE,
+        distance_m: expect.closeTo(2 * haversineDistance(SPACE_NEEDLE, MOUNT_RAINIER), 5),
+      },
+    ]);
+  });
+
   it('samples a two-vertex path at even fractions, dropping a duplicate vertex', () => {
     const result = resamplePath(
       [
@@ -215,10 +227,11 @@ describe('resamplePath', () => {
     const result = resamplePath([SPACE_NEEDLE, MOUNT_RAINIER], 7);
     if (result.kind !== 'ok') throw new Error('expected an ok resampling');
     expect(result.samples).toHaveLength(7);
-    expect(result.samples[0]).toStrictEqual({ ...SPACE_NEEDLE, distance_m: 0 });
+    expect(result.samples[0]).toStrictEqual({ ...SPACE_NEEDLE, distance_m: 0, vertex_index: 0 });
     expect(result.samples.at(-1)).toStrictEqual({
       ...MOUNT_RAINIER,
       distance_m: result.total_distance_m,
+      vertex_index: 1,
     });
   });
 
@@ -239,7 +252,7 @@ describe('resamplePath', () => {
     }
   });
 
-  it('measures a multi-vertex route along its segments and does not force vertices in', () => {
+  it('uses the earlier position when a corner falls exactly halfway between samples', () => {
     const corner: LatLon = { lat: 0, lon: 1 };
     const path: LatLon[] = [{ lat: 0, lon: 0 }, corner, { lat: 1, lon: 1 }];
     const result = resamplePath(path, 4);
@@ -249,12 +262,40 @@ describe('resamplePath', () => {
     expect(result.sample_interval_m).toBeCloseTo((2 * METERS_PER_DEGREE) / 3, 2);
     const [, second, third] = result.samples;
     expect(second?.lat).toBeCloseTo(0, 9);
-    expect(second?.lon).toBeCloseTo(2 / 3, 9);
+    expect(second?.lon).toBe(1);
+    expect(second?.vertex_index).toBe(1);
     expect(third?.lon).toBeCloseTo(1, 9);
     expect(third?.lat).toBeCloseTo(1 / 3, 9);
-    for (const sample of result.samples)
-      expect(sample).not.toStrictEqual({ ...corner, distance_m: sample.distance_m });
+    expect(third).not.toHaveProperty('vertex_index');
   });
+
+  it.each([
+    { lons: [0, 0.8, 1, 3], breaks: [], indices: [0, 2, undefined, 3] },
+    { lons: [0, 0.8, 1, 3], breaks: [1], indices: [0, 1, undefined, 3] },
+    { lons: [0, 0.8, 1, 3], breaks: [1, 2], indices: [0, 2, undefined, 3] },
+    { lons: [0, 0.5, 2.5, 3], breaks: [], indices: [0, 1, 2, 3] },
+    { lons: [0, 0.499999, 2.500001, 3], breaks: [], indices: [0, undefined, undefined, 3] },
+    { lons: [0, 1.49, 1.51, 3], breaks: [2, 1], indices: [0, 1, undefined, 3] },
+    { lons: [0, 1, 1.5, 3], breaks: [], indices: [0, 1, 2, 3] },
+    { lons: [0, 1.500001, 3], breaks: [], indices: [0, undefined, 1, 2] },
+    { lons: [10, 10.0015, 10.003], breaks: [], indices: [0, 1, undefined, 2] },
+    { lons: [10, 10.0015000001, 10.003], breaks: [], indices: [0, undefined, 1, 2] },
+    { lons: [0, 1, 0, 1], breaks: [2], indices: [0, 1, 2, 3] },
+  ])(
+    'assigns $lons with breaks $breaks by priority and bounded spacing',
+    ({ lons, breaks, indices }) => {
+      const route = resamplePath(
+        lons.map((lon) => ({ lat: 0, lon })),
+        4,
+        breaks,
+      );
+      if (route.kind !== 'ok') throw new Error('expected a valid route');
+      expect(route.samples.map((s) => s.vertex_index)).toEqual(indices);
+      for (const sample of route.samples) {
+        if (sample.vertex_index !== undefined) expect(sample.lon).toBe(lons[sample.vertex_index]);
+      }
+    },
+  );
 
   it('puts a sample exactly on an interior vertex when the spacing lands there', () => {
     const result = resamplePath(
@@ -291,6 +332,9 @@ describe('resamplePath', () => {
     expect(result.samples).toHaveLength(250);
     for (let i = 1; i < result.samples.length; i++) {
       expect(result.samples[i]?.distance_m).toBeGreaterThan(result.samples[i - 1]?.distance_m ?? 0);
+      const gap = Number(result.samples[i]?.distance_m) - Number(result.samples[i - 1]?.distance_m);
+      expect(gap / result.sample_interval_m).toBeGreaterThanOrEqual(0.5);
+      expect(gap / result.sample_interval_m).toBeLessThanOrEqual(2);
     }
   });
 
@@ -361,6 +405,38 @@ describe('resamplePath', () => {
 });
 
 describe('profileStats', () => {
+  it('charges a change crossing missing breaks to the later leg over its actual unrounded span', () => {
+    const stats = profileStats(
+      [
+        { distance_m: 0 },
+        { distance_m: 1.25, elevation_m: 10 },
+        { distance_m: 2.125 },
+        { distance_m: 3.125 },
+        { distance_m: 4.375, elevation_m: 9.75 },
+        { distance_m: 6, elevation_m: 10.5 },
+      ],
+      new Map([
+        [2, 3],
+        [3, 4],
+        [5, 7],
+      ]),
+    );
+    expect(stats.grades_pct[4]).toBe(-8);
+    expect(stats.legs).toStrictEqual([
+      { from_vertex: 0, to_vertex: 3, distance_m: 2.125, missing_samples: 2 },
+      { from_vertex: 3, to_vertex: 4, distance_m: 1, missing_samples: 1 },
+      {
+        from_vertex: 4,
+        to_vertex: 7,
+        distance_m: 2.875,
+        missing_samples: 0,
+        ascent_m: 0.75,
+        descent_m: 0.25,
+      },
+    ]);
+    expect(stats).toMatchObject({ ascent_m: 0.75, descent_m: 0.25 });
+  });
+
   it('bridges gaps: ascent, descent, grades, and extremes over [100, -, 110, 105, 110]', () => {
     const stats = profileStats([
       { distance_m: 0, elevation_m: 100 },

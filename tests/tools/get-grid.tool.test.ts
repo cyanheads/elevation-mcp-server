@@ -34,6 +34,7 @@ import {
   structured,
   useUpstreams,
 } from '../fixtures/tool-harness.js';
+import { imageSampleRow, parseImageSamplePoints } from '../fixtures/usgs-image-server.js';
 
 /** A small box near the equator, outside 3DEP coverage: 3 x 3 nodes at these coordinates. */
 const BOX = { south: 0, west: 0, north: 0.002, east: 0.004 };
@@ -118,7 +119,14 @@ describe('input validation', () => {
   const parse = (input: unknown) => getGridTool.input.safeParse(input);
 
   it('defaults rows and cols to 10 and source to auto', () => {
-    expect(parse(BOX).data).toEqual({ ...BOX, rows: 10, cols: 10, source: 'auto' });
+    expect(parse(BOX).data).toEqual({
+      ...BOX,
+      rows: 10,
+      cols: 10,
+      include_rasters: false,
+      source: 'auto',
+    });
+    expect(parse({ ...BOX, include_rasters: 'yes' }).success).toBe(false);
   });
 
   it('reads blank rows, cols, and source as unset', () => {
@@ -126,6 +134,7 @@ describe('input validation', () => {
       ...BOX,
       rows: 10,
       cols: 10,
+      include_rasters: false,
       source: 'auto',
     });
   });
@@ -208,6 +217,19 @@ describe('input validation', () => {
 });
 
 describe('success results', () => {
+  it('keeps all nodes in a fine grid with shared lookups', async () => {
+    const http = useUpstreams({ otd: otdByPoint(() => srtm(10)) });
+    const result = await run({ ...GRID_3X3, north: 0.000001, east: 0.000001, rows: 5, cols: 5 });
+    expect(structured(result).elevations_m).toStrictEqual(
+      Array.from({ length: 5 }, () => [10, 10, 10, 10, 10]),
+    );
+    expect((await otdRequests(http)).flat()).toHaveLength(4);
+    expect(structured(result).row_spacing_m).toBeCloseTo(0.02779877, 8);
+    expect(structured(result).col_spacing_m).toBeCloseTo(0.02779877, 8);
+    expect(contentText(result)).toContain('0.0277987700584 m between rows');
+    expect(contentText(result)).toContain('0.0277987700584 m between columns');
+  });
+
   const matrix: Matrix = [
     [srtm(100), srtm(110), srtm(120)],
     [srtm(105), undefined, srtm(130)],
@@ -378,6 +400,46 @@ describe('success results', () => {
     expect(catalogRequestCount(http)).toBe(0);
   });
 
+  it('groups named rasters by both dates and counts missing metadata independently', async () => {
+    const attributes = [
+      { Name: 'King|[WA](x)*', StartDate: 201004, EndDate: '2021' },
+      { Name: 'King|[WA](x)*', StartDate: 201004, EndDate: '20210601' },
+      { Name: 'King|[WA](x)*', StartDate: 201005, EndDate: '20210601' },
+      { Name: 'King|[WA](x)*', StartDate: 201005, EndDate: '20210601' },
+      { Name: ' ', EndDate: '1995' },
+      { Name: 'Alaska', StartDate: 1900 },
+    ];
+    const http = useUpstreams({
+      imageSamples: async (request) =>
+        Response.json({
+          samples: (await parseImageSamplePoints(request)).map((point, i) =>
+            imageSampleRow(point, i, { value: 10, attributes: attributes[i] }),
+          ),
+        }),
+    });
+    const result = await run({ ...NA_BOX, rows: 2, cols: 3, include_rasters: true });
+    expect(structured(result).acquisition_range).toEqual({
+      earliest: '1995',
+      latest: '2021',
+      samples_without_dates: 1,
+    });
+    expect(structured(result).rasters).toEqual([
+      { name: 'King|[WA](x)*', start_date: '2010-05', end_date: '2021-06-01', samples: 2 },
+      { name: 'Alaska', start_date: '1900', samples: 1 },
+      { name: 'King|[WA](x)*', start_date: '2010-04', end_date: '2021', samples: 1 },
+      { name: 'King|[WA](x)*', start_date: '2010-04', end_date: '2021-06-01', samples: 1 },
+    ]);
+    const notice = 'Raster name unavailable for 1 USGS 3DEP sample.';
+    expect(structured(result).notice).toContain(notice);
+    expect(contentText(result)).toContain(notice);
+    expect(contentText(result)).toContain('1995 to 2021 (1 sample without end dates)');
+    expect(contentText(result)).toContain(
+      'King\\|\\[WA\\](x)\\* (start 2010-05, end 2021-06-01, 2 samples)',
+    );
+    expect(contentText(result)).toContain('Alaska (start 1900, end unknown, 1 sample)');
+    expect(http.calls).toHaveLength(1);
+  });
+
   describe('a box on the 3DEP coverage edge', () => {
     const useMixedBox = () =>
       useUpstreams({
@@ -403,6 +465,8 @@ describe('success results', () => {
         ['mapzen', 'usgs_3dep'],
       ]);
       expect(out.datasets_used).toEqual({ usgs_3dep: 2, srtm30m: 1, mapzen: 1 });
+      expect(out.acquisition_range).toEqual({ samples_without_dates: 2 });
+      expect(out).not.toHaveProperty('rasters');
       expect(out.resolution_m_range).toEqual({ min_m: 1, max_m: 30.9 });
       expect(out.source_mode).toBe('auto');
       expect(out.summary.lowest).toMatchObject({ row: 1, col: 0, elevation_m: -3 });
@@ -747,8 +811,9 @@ describe('notices', () => {
       useUpstreams({ otd: otdByPoint(() => srtm(100)) });
       const result = await run(wide);
       expect(structured(result).row_spacing_m).toBe(55_597.5);
+      expect(contentText(result)).toContain('summary.highest or summary.lowest');
       expect(structured(result).notice).toBe(
-        'Nodes are about 55598 m apart against a 30.9 m source, so peaks and pits between nodes are missed; re-grid a smaller box around summary.highest to refine it.',
+        'Nodes are about 55598 m apart against a 30.9 m source, so peaks and pits between nodes are missed; re-grid a smaller box around summary.highest or summary.lowest to refine it.',
       );
     });
 
@@ -808,7 +873,7 @@ describe('notices', () => {
       '1 of 4 cells has no data (null); summary values cover only cells with data. ' +
         'The box spans the USGS 3DEP coverage edge (1 cell from USGS 3DEP, 2 from Open Topo Data); the highest and lowest points compare values of different resolution and surface model. ' +
         '1 cell comes from Mapzen with values below 0 m, which over open water are sea-floor depths; summary.lowest and the mean include them. ' +
-        'Nodes are about 222 m apart against a 1 m source, so peaks and pits between nodes are missed; re-grid a smaller box around summary.highest to refine it.',
+        'Nodes are about 222 m apart against a 1 m source, so peaks and pits between nodes are missed; re-grid a smaller box around summary.highest or summary.lowest to refine it.',
     );
   });
 });
@@ -941,7 +1006,7 @@ describe('format()', () => {
     const hostile =
       '6/5/2021\r\n| injected | row |\r\n# Heading\n[link](https://evil.test) <b>x</b>';
 
-    it('never reaches either surface: the grid carries no upstream-authored text', async () => {
+    it('keeps EPQS text off both surfaces and reports unknown dates', async () => {
       useUpstreams({
         epqs: epqsByPoint(() =>
           epqsResponse(epqsHitBody({ acquisitionDate: hostile, resolution: 1 })),
@@ -952,7 +1017,9 @@ describe('format()', () => {
       const everything = JSON.stringify(result.structuredContent) + contentText(result);
       expect(everything).not.toContain('injected');
       expect(everything).not.toContain('evil.test');
-      expect(everything).not.toContain('acquisition');
+      expect(everything).not.toContain('6/5/2021');
+      expect(structured(result).acquisition_range).toEqual({ samples_without_dates: 4 });
+      expect(contentText(result)).toContain('4 samples without end dates');
     });
 
     it('keeps one matrix row per grid row when upstream text carries line breaks', async () => {

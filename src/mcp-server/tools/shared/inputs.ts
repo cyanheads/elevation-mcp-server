@@ -53,6 +53,16 @@ export const blankAsUnset = <T extends z.ZodType>(schema: T, scalar?: ScalarFiel
     return candidate;
   }, schema);
 
+/** Optional detailed raster provenance on computed terrain tools. */
+export const includeRastersInput = (tool: ScalarField['tool']) =>
+  blankAsUnset(z.boolean().default(false), {
+    kind: 'boolean',
+    tool,
+    field: 'include_rasters',
+  }).describe(
+    'List named USGS 3DEP rasters, collection dates and sample counts (default false). The acquisition range is included for any 3DEP samples either way.',
+  );
+
 /**
  * An array of `min`–`max` items. An oversized array fails on its length alone:
  * the preprocess step raises the `too_big` issue itself, which stops the pipe

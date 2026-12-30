@@ -7,8 +7,12 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { agree, countOf } from '@/mcp-server/tools/shared/format.js';
-import { blankAsUnset, SourceSchema } from '@/mcp-server/tools/shared/inputs.js';
+import { agree, countOf, reportMeters } from '@/mcp-server/tools/shared/format.js';
+import {
+  blankAsUnset,
+  includeRastersInput,
+  SourceSchema,
+} from '@/mcp-server/tools/shared/inputs.js';
 import {
   DatasetsUsedSchema,
   formatDatasetsUsed,
@@ -18,6 +22,11 @@ import {
   summarizeProvenance,
   VerticalReferenceSchema,
 } from '@/mcp-server/tools/shared/outputs.js';
+import {
+  formatRasters,
+  rasterFields,
+  summarizeRasters,
+} from '@/mcp-server/tools/shared/raster-summary.js';
 import { attributionFor, verticalReferenceFor } from '@/services/elevation/attribution.js';
 import { getElevationSampler } from '@/services/elevation/elevation-sampler.js';
 import { gridNodes } from '@/services/elevation/geometry.js';
@@ -76,6 +85,7 @@ export const getGridTool = tool('elevation_get_grid', {
     east: z.number().min(-180).max(180).describe('Eastern edge longitude, decimal degrees.'),
     rows: gridDimension('rows', 'rows, north to south'),
     cols: gridDimension('cols', 'columns, west to east'),
+    include_rasters: includeRastersInput('elevation_get_grid'),
     source: SourceSchema,
   }),
   output: z.object({
@@ -131,6 +141,7 @@ export const getGridTool = tool('elevation_get_grid', {
     cells_with_data: z.number().int().describe('Nodes with an elevation.'),
     missing_cells: z.number().int().describe('Nodes no queried dataset answered.'),
     datasets_used: DatasetsUsedSchema,
+    ...rasterFields,
     resolution_m_range: ResolutionRangeSchema.optional(),
     source_mode: z
       .enum(SOURCE_MODES)
@@ -289,7 +300,9 @@ export const getGridTool = tool('elevation_get_grid', {
     }
 
     const relief = roundTo(highest.elevation_m - lowest.elevation_m, 2);
+    const rasterSummary = summarizeRasters(sampled, input.include_rasters);
     const result = {
+      ...rasterSummary.fields,
       south,
       west,
       north,
@@ -298,8 +311,8 @@ export const getGridTool = tool('elevation_get_grid', {
       cols,
       latitudes_deg: grid.latitudes_deg.map((lat) => roundTo(lat, 6)),
       longitudes_deg: grid.longitudes_deg.map((lon) => roundTo(lon, 6)),
-      row_spacing_m: roundTo(grid.row_spacing_m, 1),
-      col_spacing_m: roundTo(grid.col_spacing_m, 1),
+      row_spacing_m: reportMeters(grid.row_spacing_m),
+      col_spacing_m: reportMeters(grid.col_spacing_m),
       elevations_m,
       cell_datasets,
       summary: {
@@ -344,9 +357,10 @@ export const getGridTool = tool('elevation_get_grid', {
     const spacing = Math.max(result.row_spacing_m, result.col_spacing_m);
     if (range && spacing > 20 * range.min_m) {
       fragments.push(
-        `Nodes are about ${roundTo(spacing, 0)} m apart against a ${range.min_m} m source, so peaks and pits between nodes are missed; re-grid a smaller box around summary.highest to refine it.`,
+        `Nodes are about ${roundTo(spacing, 0)} m apart against a ${range.min_m} m source, so peaks and pits between nodes are missed; re-grid a smaller box around summary.highest or summary.lowest to refine it.`,
       );
     }
+    if (rasterSummary.notice) fragments.push(rasterSummary.notice);
     if (fragments.length > 0) ctx.enrich.notice(fragments.join(' '));
 
     return result;
@@ -391,6 +405,7 @@ export const getGridTool = tool('elevation_get_grid', {
       `- **Mean:** ${summary.mean_elevation_m} m; **relief:** ${summary.relief_m} m (${summary.relief_ft} ft)`,
       `- **Coverage:** ${result.cells_with_data} of ${result.rows * result.cols} cells with data (${result.missing_cells} missing)`,
       `- **Datasets:** ${formatDatasetsUsed(result.datasets_used)}; resolution ${formatResolutionRange(result.resolution_m_range)}`,
+      ...formatRasters(result),
       '',
       '**Elevation (m)**, rows north to south, columns west to east (row 0 = north, col 0 = west):',
       '',

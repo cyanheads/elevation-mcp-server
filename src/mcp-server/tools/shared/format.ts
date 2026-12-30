@@ -5,6 +5,19 @@
  * @module mcp-server/tools/shared/format
  */
 
+import { roundTo } from '@/services/elevation/units.js';
+
+/** Keep distances on the same scale when a step is shorter than the usual display unit. */
+export function reportMeters(meters: number, fine = meters < 0.1): number {
+  return fine ? Number(meters.toPrecision(12)) : roundTo(meters, 1);
+}
+
+/** Omit the kilometer conversion when it would display a positive length as zero. */
+export function formatLength(meters: number): string {
+  const km = roundTo(meters / 1_000, 2);
+  return km ? `${meters} m (${km} km)` : `${meters} m`;
+}
+
 /** Line-break characters; each becomes one space once a CRLF pair is folded to LF. */
 const LINE_BREAKS = new Set([0x0a, 0x0d, 0x85, 0x2028, 0x2029]);
 

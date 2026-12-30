@@ -275,7 +275,7 @@ describe('success results', () => {
         dataset: 'usgs_3dep',
         resolution_m: 30.9,
         raster_id: 102575,
-        acquisition_date: '2021-07-09',
+        acquisition_date: '2021-09-07',
       },
       {
         lat: 30,
@@ -680,13 +680,27 @@ describe('every declared reason on the wire', () => {
 
   it('opentopodata_rate_limited: a 429 with a long Retry-After, carrying retryAfter in seconds', async () => {
     useUpstreams({ otd: () => otdResponse(OTD_429_BODY, 429, { 'retry-after': '30' }) });
+    const result = await run({ points: [LONDON], source: 'opentopodata' });
+    expect(contentText(result)).toContain('retry after 30 s');
     const error = expectDeclaredError(
-      await run({ points: [LONDON], source: 'opentopodata' }),
+      result,
       'opentopodata_rate_limited',
       JsonRpcErrorCode.RateLimited,
     );
     expect(error.data).toMatchObject({ retryable: true, retryAfter: 30 });
     expect(JSON.stringify(error)).not.toContain('Rate limit exceeded.');
+  });
+
+  it('omits a wait longer than one day from both error surfaces', async () => {
+    useUpstreams({ otd: () => otdResponse(OTD_429_BODY, 429, { 'retry-after': '86401' }) });
+    const result = await run({ points: [LONDON], source: 'opentopodata' });
+    const error = expectDeclaredError(
+      result,
+      'opentopodata_rate_limited',
+      JsonRpcErrorCode.RateLimited,
+    );
+    expect(error.data).not.toHaveProperty('retryAfter');
+    expect(contentText(result)).not.toContain('retry after');
   });
 
   it('opentopodata_daily_limit: the public instance window spent, nothing sent, not retryable', async () => {
@@ -843,7 +857,7 @@ describe('format()', () => {
           dataset: 'usgs_3dep',
           resolution_m: 1,
           raster_id: 102575,
-          acquisition_date: '2021-07-09',
+          acquisition_date: '2021-09-07',
         },
         {
           lat: 30,
@@ -870,7 +884,7 @@ describe('format()', () => {
 
     expect(text).toContain('**2 of 3 points have elevation data** (source: auto)');
     expect(text).toContain(
-      '| # | Lat, Lon | Status | Elevation (m / ft) | Dataset | Resolution (m) | Raster | Acquired |',
+      '| # | Lat, Lon | Status | Elevation (m / ft) | Dataset | Resolution (m) | Raster ID | Collection start | Collection end |',
     );
     for (const point of output.points) {
       for (const value of Object.values(point)) expect(text).toContain(String(value));
@@ -884,9 +898,9 @@ describe('format()', () => {
       .split('\n')
       .filter((line) => /^\| \d+ /.test(line));
     expect(rows).toEqual([
-      '| 1 | 47.6062, -122.3321 | ok | 52.38 / 171.9 | usgs_3dep | 1 | 102575 | 2021-07-09 |',
-      '| 2 | 30, -140 | ok | -4389 / -14399.6 | mapzen | varies | — | — |',
-      '| 3 | 80, 100 | no_data | no data | no data | no data | — | — |',
+      '| 1 | 47.6062, -122.3321 | ok | 52.38 / 171.9 | usgs_3dep | 1 | 102575 | — | 2021-09-07 |',
+      '| 2 | 30, -140 | ok | -4389 / -14399.6 | mapzen | varies | — | — | — |',
+      '| 3 | 80, 100 | no_data | no data | no data | no data | — | — | — |',
     ]);
   });
 
@@ -924,6 +938,34 @@ describe('format()', () => {
   describe('upstream-authored acquisition dates', () => {
     const hostileDate =
       '6/5/2021\r\n| injected | row |\r\n# Heading\n[link](https://evil.test) <b>x</b>';
+
+    it('keeps the raster collection dates at catalog precision even when the timestamp disagrees', async () => {
+      useUpstreams({
+        epqs: seattleFromUsgs,
+        catalog: () =>
+          Response.json({
+            features: [
+              {
+                attributes: {
+                  OBJECTID: 102575,
+                  AcquisitionDate: 1625788800000,
+                  EndDate: '20210907',
+                  StartDate: 202104,
+                  Name: 'King|[WA](x)*',
+                },
+              },
+            ],
+          }),
+      });
+      const result = await run({ points: [SEATTLE] });
+      expect(structured(result).points?.[0]).toMatchObject({
+        raster_name: 'King|[WA](x)*',
+        acquisition_start_date: '2021-04',
+        acquisition_date: '2021-09-07',
+      });
+      expect(contentText(result)).toContain('King\\|\\[WA\\](x)\\*');
+      expect(contentText(result)).toContain('2021-04 | 2021-09-07');
+    });
 
     it('ignores the EPQS date and reports unavailable catalog metadata without losing elevation', async () => {
       useUpstreams({
@@ -963,13 +1005,13 @@ describe('format()', () => {
       expect(out.points_with_data).toBe(4);
       expect(out.points?.map((point) => point.acquisition_date)).toEqual([
         undefined,
-        '2021-07-09',
+        '2021-09-07',
         undefined,
         undefined,
       ]);
       expect(out.notice).toContain('Values come from USGS 3DEP (3 points');
       expect(out.notice).toContain('Acquisition date unavailable for 2 USGS 3DEP points.');
-      expect(contentText(result)).toContain('2021-07-09');
+      expect(contentText(result)).toContain('2021-09-07');
       expect(contentText(result)).toContain(out.notice);
       expect(contentText(result)).not.toContain('injected');
       expect(http.calls.filter((call) => call.request.url === CATALOG_URL)).toHaveLength(1);

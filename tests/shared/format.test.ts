@@ -5,7 +5,24 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { inlineText } from '@/mcp-server/tools/shared/format.js';
+import { formatLength, inlineText, reportMeters } from '@/mcp-server/tools/shared/format.js';
+
+describe('distance precision', () => {
+  it.each([
+    [0, 0],
+    [0.049, 0.049],
+    [0.0999, 0.0999],
+    [0.1, 0.1],
+    [0.149, 0.1],
+    [123.45, 123.5],
+  ])('reports %d m as %d', (meters, expected) => {
+    expect(reportMeters(meters)).toBe(expected);
+  });
+  it('omits only conversions that would round to zero', () => {
+    expect(formatLength(4.9)).toBe('4.9 m');
+    expect(formatLength(5)).toBe('5 m (0.01 km)');
+  });
+});
 
 /** The character at `code`, for invisible characters. */
 const cp = (code: number) => String.fromCodePoint(code);
